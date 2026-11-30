@@ -93,6 +93,7 @@ public:
 
     Output *cursorOutput() const;
     Output *outputAt(const QPointF &pos) const;
+    Output *outputForAnchor(const QPointF &globalAnchor) const;
     Output *outputForPopup(SurfaceWrapper *surface) const;
     void updateEdgeTilePreview(SurfaceWrapper::TileMode mode, Output *out, WSeat *seat = nullptr);
     Output *primaryOutput() const;

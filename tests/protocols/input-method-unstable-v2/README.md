@@ -16,16 +16,21 @@
 | --- | --- | --- | --- |
 | inactive 接受编辑状态 | 首个 input method 在未 `activate` 时依次 `commit_string`、`set_preedit_string`、`delete_surrounding_text`、`commit(0)` | 请求不造成协议错误，也不产生 input-method event；后续 active text-input 的 reset 语义由下一层 E 测试验证 | P |
 | popup 角色和销毁顺序 | 为无角色 `wl_surface` 调用 `get_input_popup_surface`，先销毁 popup 再销毁 surface | 创建和销毁均无协议错误 | P |
+| 跨容器的置顶和下沉 | 第一个 toplevel 持有 input popup，激活第二个 toplevel 再将它下移 | 第二个 wrapper 先排到第一个之后，再移至其前。候选窗留在独立容器，不能成为工作区的堆叠锚点 | E |
 | 同容器的嵌套子窗口 | 在同一父窗口下创建两个子窗口，其中一个再带子窗口。将另一个置顶、下沉，解除父子关系后再移至原父窗口下方 | Qt 场景顺序与逻辑子窗口列表一致；独立窗口下沉时不拆开父窗口和后代 | E |
 | focused text-input 的状态快照 | fake app 映射 xdg toplevel，并 enable text-input-v2，设置 surrounding text/content type/cursor rectangle | fake IM 收到 `activate`、`surrounding_text("abc",3,3)`、`text_change_cause(input_method)`、`content_type(auto_completion,email)` 和一个 `done` | E |
 | focused text-input 的 disable/再 enable | fake app 在仍 focused 时 `disable`，随后对同一 surface 再 `enable` | fake IM 先收到一次 `deactivate`，再收到第二次 `activate`；生产 helper 不残留旧 text-input | E |
+| 同 client 焦点移出/移回 text-input | fake app 映射第二个 xdg toplevel（无 text-input），切到它再切回 text-input 窗口 | 切出时 text-input 收到 `leave`、IM 收到 `deactivate`；切回时 text-input 重新 `enter`、IM 重新 `activate`，且不会把 enter 送给 client 未 enable 的 surface | E |
 | IM 编辑结果回传应用 | fake IM 设置 delete、commit string、preedit 后 `commit(0)` | fake app 收到正确的 `delete_surrounding_text(1,2)`、`commit_string("committed")`、preedit string/cursor/styling | E |
 | 清空 preedit | fake IM 在不发送 `set_preedit_string` 的情况下 `commit`（fcitx5 清空 preedit 时的行为） | fake app 再次收到 `preedit_string` 且文本为空，残留的组合文本被清除（此前只在非空时转发，导致应用永远保留旧 preedit） | E |
 | 丢焦点时清 preedit | fake IM 被销毁，focused text-input 因此收到 `leave`（与切窗口时走同一条 `sendLeave()` 路径） | fake app 在 `leave` 前再收到一次空的 `preedit_string`（断言同时校验事件先后顺序），组合文本被清除而不是留给客户端自行处理 | E |
-| 输入法重启后只激活一次 | 文本框仍 enabled 且 focused 时销毁 fake IM，再在同一 seat 上重建 fake IM | 新 fake IM 只收到一次 `activate`（`surrounding_text`、`done` 也各 1 次），fake app 收到第二次 `enter`：`resendKeyboardFocus()` 里的 `sendEnter()` 已经通过 `enabled()` 完成激活，`handleNewIMV2()` 不得再补发一次，否则 v2 客户端会看到重复的 activate/surrounding_text/content_type/done 序列 | E |
-| 两个 text input 各激活一次 | 一个 fake app 在同一 surface 上启用两个 text input v2，再重建 fake IM | 新 fake IM 收到 2 次 `activate`（每个 text input 一次）：resend 期间已经发生过激活时不得再补发，否则会变成 3 次 | E |
+| 输入法重启后只激活一次 | 文本框仍 enabled 且 focused 时销毁 fake IM，再在同一 seat 上重建 fake IM | 新 fake IM 只收到一次 `activate`（`surrounding_text`、`done` 也各 1 次）：本地 `handleNewIMV2()` 只重新 resend focus，`reconcileTextInput()` 是唯一激活点，`handleNewIMV2()` 不得再补发一次 | E |
+| 同一 surface 上两个 text input | 一个 fake app 在同一 surface 上启用两个 text input v2，再重建 fake IM | 本地 helper 只保留一个 eligible text-input owner；新 fake IM 只收到 1 次 `activate`，不会因为第二个 enable 或 resend 重复激活 | E |
 | active popup 定位 | fake IM 为 roleless surface 创建 popup | 收到生产 helper 按 text-input cursor rectangle 发出的 `text_input_rectangle(11,12,13,14)` | E |
+| 无父候选窗跟随光标 | IM 连接创建带候选窗标签的 xdg toplevel，应用在同一输入框提交两次 cursor rectangle，第二次宽度为 0 | 不切换焦点，候选窗的 `normalGeometry` 随光标向右移动 30、向下移动 15 个逻辑像素 | E |
+| 输入窗口跨屏 | 不再提交 cursor rectangle，服务端将当前输入窗口移动到另一块 headless 输出 | 候选窗的中心和 `ownsOutput()` 同步迁移到目标输出 | E |
 | keyboard grab 资源 | `grab_keyboard` 后 roundtrip，再 `release` | 子资源可创建并按 release 生命周期销毁 | P |
+| popup grab 抢占键盘 | 同 client 在 focused text-input 上弹出带 `xdg_popup.grab` 的 popup，再注入物理键，随后销毁 popup 再注入 | popup grab 生效期间 fake IM 收不到 `key` 且不会被 `deactivate`；popup 销毁后同一次注入重新送达 fake IM | E |
 | 每 seat 唯一 input method | 同一 `wl_seat` 再次 `get_input_method` | 第二对象只收到一次 `unavailable`，没有其他 event | P |
 | manager 与子对象生命周期分离 | `zwp_input_method_manager_v2.destroy` 后继续向第一个 IM 提交并 roundtrip | 已创建的 IM 未被 manager destroy 连带销毁，也没有协议错误 | P |
 
@@ -52,20 +57,19 @@ IM 的 delete/commit/preedit 随后经同一生产 helper 回传到第一个 cli
 modifier、repeat-info 也由另一 client 的 virtual keyboard 经真实 `WSeat` 转发。因此状态同步、
 编辑回传、popup rectangle 与 grab 输入为 E 级；inactive、重复 IM 与资源销毁仍为 P 级。
 
-### 输入法重启只激活一次
+### 输入法重启与多 text input
 
-销毁 fake IM 会让生产 `notifyLeave()` 对仍聚焦的 text-input-v2 调用 `sendLeave()`，
-该 text-input 随即 `disabled()`，`WInputMethodHelper` 因此清空 `enabledTextInput`，但
-`WTextInputV2` 自己的 `enabledSurface` 仍然保留。重建 fake IM 时 `resendKeyboardFocus()`
-重新 `sendEnter()`，`WTextInputV2::sendEnter()` 又发出 `enabled()`，`handleTIEnabled()`
-已经完成一次激活；`handleNewIMV2()` 里“输入法上线后补发激活”的逻辑必须只在 resend 期间
-没有发生过激活时才补发，否则会再激活一次。断言 `activate`、`surrounding_text`、`done`
-各为 1，去掉“resend 前后比较激活次数”这一判断后该用例失败（`activate` 变成 2）。
+销毁 fake IM 会让生产 `notifyLeave()` 对仍聚焦的 text-input-v2 调用 `sendLeave()`，该
+text-input 的 `enabledSurface` 仍然保留，但 `focusedSurface` 被清空。重建 fake IM 时
+`resendKeyboardFocus()` 重新 `sendEnter()`，随后 `reconcileTextInput()` 激活该 text input。
+本地 `WTextInputV2::sendEnter()` 不再发出 `enabled()`，`handleNewIMV2()` 也不在 resend
+之后补发激活，因此新 fake IM 只看到一次 `activate`/`surrounding_text`/`done`。
 
-同一个客户端在同一 surface 上启用两个 text input 时，`handleTIEnabled()` 会依次经过两个
-text input 并最终回到 resend 之前那个，所以不能用“`enabledTextInput()` 是否还是原来那个”
-判断 resend 有没有激活过；这里改用 `WInputMethodHelper` 内部的激活计数，该场景断言
-`activate` 为 2（每个 text input 一次），回到指针比较则变成 3。
+本地 helper 的模型是“同一时刻只有一个 eligible text-input owner”。同一个客户端在同一
+surface 上启用两个 text input 时，`enabledTextInputs` 仍会记录两者，但
+`findEligibleTextInput()` 只选择最新的 eligible 对象并激活一次；这与上游旧 helper
+“每个 text input 各 activate 一次”的模型不同。测试因此断言新 fake IM 只收到 1 次
+`activate`，而不是上游旧测试的 2 次。
 
 ## 已知边界 / 下一项结果
 
@@ -76,10 +80,12 @@ input method 7、popup 1、keyboard grab 1。
 `text_change_cause`、`content_type`、`done`、`text_input_rectangle`，并由 fake text-input 断言
 IM commit 的文本 event。client 在仍 focused 时 `disable` 会经生产
 `WTextInputV2::clearEnabledSurface()` 触发 `disabled()`，再由 `WInputMethodHelper` 向 IM 发
-`deactivate`；同一 text-input 再次 `enable` 会重新 `activate`。下列 event 仍未覆盖，不能以
-headless 空 seat 的“没有 event”冒充覆盖：
+`deactivate`；同一 text-input 再次 `enable` 会重新 `activate`。同 client 的第二个
+toplevel 也已覆盖：切出 text-input 时 `deactivate`，切回时重新 `enter`/`activate`，且不会把
+enter 送给 client 未 enable 的 surface。下列 event 仍未覆盖，不能以 headless 空 seat 的
+“没有 event”冒充覆盖：
 
-- focus 转移导致的 `deactivate`，以及连续 text-input state update 是否只传递最新快照。
+- 连续 text-input state update 是否只传递最新快照。
 
 自包含测试已经由另一个 client 的 virtual keyboard 驱动并断言 keyboard-grab 的
 `keymap`、`key`、`modifiers`、`repeat_info`；使用另一 client 避免 IM 自己注入的 virtual keyboard

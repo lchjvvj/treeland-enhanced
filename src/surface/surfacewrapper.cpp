@@ -320,6 +320,8 @@ void SurfaceWrapper::invalidate()
     }
     for (auto subS : std::as_const(m_subSurfaces)) {
         subS->m_parentSurface = nullptr;
+        if (subS->m_inputPopupPlacementParent == this)
+            subS->m_inputPopupPlacementParent = nullptr;
     }
 
     updateHasActiveCapability(ActiveControlState::MappedOrSplash, false);
@@ -1290,6 +1292,31 @@ SurfaceWrapper::Type SurfaceWrapper::type() const
 SurfaceWrapper *SurfaceWrapper::parentSurface() const
 {
     return m_parentSurface;
+}
+
+SurfaceWrapper *SurfaceWrapper::inputPopupPlacementParent() const
+{
+    return m_inputPopupPlacementParent;
+}
+
+void SurfaceWrapper::setInputPopupPlacementParent(SurfaceWrapper *parent)
+{
+    if (m_inputPopupPlacementParent == parent)
+        return;
+    if (m_inputPopupPlacementParent)
+        disconnect(m_inputPopupPlacementParent, &SurfaceWrapper::geometryChanged,
+                   this, &SurfaceWrapper::updateInputPopupPosition);
+    m_inputPopupPlacementParent = parent;
+    if (parent) {
+        connect(parent, &SurfaceWrapper::geometryChanged, this, &SurfaceWrapper::updateInputPopupPosition);
+        updateInputPopupPosition();
+    }
+}
+
+void SurfaceWrapper::updateInputPopupPosition()
+{
+    if (m_ownsOutput && !m_wrapperAboutToRemove)
+        m_ownsOutput->arrangePopupSurface(this);
 }
 
 Output *SurfaceWrapper::ownsOutput() const

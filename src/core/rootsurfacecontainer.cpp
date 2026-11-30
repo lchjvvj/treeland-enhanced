@@ -486,8 +486,11 @@ Output *RootSurfaceContainer::outputForPopup(SurfaceWrapper *surface) const
     if (root->type() == SurfaceWrapper::Type::Layer)
         return root->ownsOutput();
 
-    const QPointF globalAnchor =
-        root->position() + root->mapFromSurface(xdgPopup->getToplevelAnchorPoint());
+    return outputForAnchor(root->position() + root->mapFromSurface(xdgPopup->getToplevelAnchorPoint()));
+}
+
+Output *RootSurfaceContainer::outputForAnchor(const QPointF &globalAnchor) const
+{
     if (auto *out = outputAt(globalAnchor))
         return out;
 

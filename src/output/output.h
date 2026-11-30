@@ -157,6 +157,8 @@ public:
                               const QRectF &normalGeo,
                               const QRectF &outputRect) const;
 
+    void arrangePopupSurface(SurfaceWrapper *surface);
+
 Q_SIGNALS:
     void rotationOutputHandlerChanged();
     void configChanged();
@@ -201,7 +203,6 @@ private:
     void layoutSurface(SurfaceWrapper *surface, ArrangeReason reason);
     void handleSurfaceSizeChanged();
     void handleSurfaceContainerReady();
-    void arrangePopupSurface(SurfaceWrapper *surface);
     void arrangeNonLayerSurfaces(ArrangeReason reason, bool outputGeometryChanged = false);
     // Whether the work area the surfaces' restore rects are expressed in moved
     // since the last arrangeAllSurfaces(), i.e. whether that arrange has to migrate
@@ -242,10 +243,10 @@ private:
     CommitColorResult finishColorCommit(OutputConfig *target, bool success,
                                         qreal brightness, uint32_t colorTemperature);
 
-    std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const;
+    std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface,
+                                                SurfaceWrapper *placementParent,
+                                                const QPointF &dPos) const;
     void unconstrainPopupSurface(SurfaceWrapper *surface);
-    void handleLayerShellPopup(SurfaceWrapper *surface, const QRectF &normalGeo);
-    void handleRegularPopup(SurfaceWrapper *surface, const QRectF &normalGeo, WOutputItem *targetOutput);
     void clearPopupCache(SurfaceWrapper *surface);
 
     QJSValue m_rotationOutputHandler;

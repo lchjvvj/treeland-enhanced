@@ -4,6 +4,7 @@ treeland_add_protocol_test(
     NAME input_method_unstable_v2
     XML "${WLROOTS_PROTOCOL_DIR}/input-method-unstable-v2.xml"
     EXTRA_XMLS
+        "${WAYLAND_PROTOCOLS_DATADIR}/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml"
         "${PROJECT_SOURCE_DIR}/waylib/src/server/protocols/private/text-input-unstable-v2.xml"
         "${WLROOTS_PROTOCOL_DIR}/virtual-keyboard-unstable-v1.xml"
     EXTRA_LIBRARIES PkgConfig::XKBCOMMON
