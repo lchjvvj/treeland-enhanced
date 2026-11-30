@@ -4,15 +4,17 @@
 #include "wbufferdumper.h"
 #include "wtools.h"
 #include "wayliblogging.h"
+#include <wrenderhelper.h>
+
+#include <wpointer.h>
+#include <wlr_all.h>
 
 #include <QImage>
 
-#include <wlr_all.h>
-
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
-WBufferDumper::DumpResult WBufferDumper::dumpBufferToImage(wlr_buffer *buffer, 
-                                                           wlr_renderer *renderer, 
+WBufferDumper::DumpResult WBufferDumper::dumpBufferToImage(wlr_buffer *buffer,
+                                                           wlr_renderer *renderer,
                                                            QImage &outputImage)
 {
     if (!buffer || !renderer) {
@@ -20,40 +22,115 @@ WBufferDumper::DumpResult WBufferDumper::dumpBufferToImage(wlr_buffer *buffer,
         return DumpResult::InvalidBuffer;
     }
 
-    wlr_texture *texture = wlr_texture_from_buffer(renderer, buffer);
+    const bool isVulkanRenderer = WRenderHelper::isVulkanRenderer(renderer);
+
+    // On the Vulkan renderer, buffers with a CPU representation (shared
+    // memory client buffers, e.g. XWayland) are copied directly. This avoids
+    // importing them as staging pixel textures, whose device layout
+    // (SHADER_READ_ONLY_OPTIMAL after upload) upstream's vulkan_read_pixels()
+    // does not account for.
+    if (isVulkanRenderer) {
+        void *data = nullptr;
+        uint32_t shmFormat = 0;
+        size_t shmStride = 0;
+        if (wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+                                             &data, &shmFormat, &shmStride)) {
+            QImage::Format mappedFormat = WTools::toImageFormat(shmFormat);
+            if (mappedFormat != QImage::Format_Invalid) {
+                QImage wrapped(static_cast<const uchar *>(data),
+                               buffer->width, buffer->height,
+                               int(shmStride), mappedFormat);
+                if (!wrapped.isNull()) {
+                    outputImage = wrapped.copy();
+                    wlr_buffer_end_data_ptr_access(buffer);
+                    return DumpResult::Success;
+                }
+            }
+            wlr_buffer_end_data_ptr_access(buffer);
+        }
+    }
+
+    WUniquePointer<wlr_texture> texture(wlr_texture_from_buffer(renderer, buffer));
     if (!texture) {
-        qCWarning(lcWlBufferDumper) << "Failed to create texture from buffer";
+        qCWarning(lcWlBufferDumper) << "Failed to create texture from buffer"
+                                    << "buffer" << buffer
+                                    << "renderer" << renderer;
         return DumpResult::TextureCreationFailed;
     }
 
-    uint32_t format = wlr_texture_preferred_read_format(texture);
-    
+    uint32_t format = wlr_texture_preferred_read_format(texture.get());
+
     QImage::Format qImageFormat = WTools::toImageFormat(format);
     if (qImageFormat == QImage::Format_Invalid) {
-        wlr_texture_destroy(texture);
+        qCWarning(lcWlBufferDumper) << "Unsupported read format for buffer dump"
+                                    << "format" << format
+                                    << "buffer" << buffer;
         return DumpResult::UnsupportedFormat;
     }
 
     outputImage = QImage(texture->width, texture->height, qImageFormat);
+    if (outputImage.isNull()) {
+        qCWarning(lcWlBufferDumper) << "Failed to allocate image for buffer dump"
+                                    << "size" << QSize(texture->width, texture->height)
+                                    << "format" << qImageFormat;
+        return DumpResult::TextureReadFailed;
+    }
+
     uint32_t stride = outputImage.bytesPerLine();
 
+#ifdef ENABLE_VULKAN_RENDER
+    // On the Vulkan renderer a DMA-BUF import is FOREIGN-owned between
+    // frames, so reading its pixels requires the wlroots-side acquire gate
+    // (producer fence wait + queue-family ownership) before touching it, and
+    // the matching release afterwards. Shared-memory buffers were already
+    // handled by the CPU copy path above; NOOP covers the remaining cases.
+    bool readbackAcquired = false;
+    if (isVulkanRenderer) {
+        const auto state = waylib_vk_texture_begin_readback(renderer, texture.get());
+        switch (state) {
+        case WLR_VK_TEXTURE_READBACK_ACQUIRED:
+            readbackAcquired = true;
+            break;
+        case WLR_VK_TEXTURE_READBACK_NOOP:
+            break;
+        case WLR_VK_TEXTURE_READBACK_ERROR:
+            qCWarning(lcWlBufferDumper) << "Vulkan texture readback acquire failed"
+                                        << "texture" << texture.get()
+                                        << "buffer" << buffer;
+            return DumpResult::ReadbackSyncFailed;
+        }
+    }
+#endif
     wlr_texture_read_pixels_options options = {};
     options.data = outputImage.bits();
     options.format = format;
     options.stride = stride;
 
-    if (!wlr_texture_read_pixels(texture, &options)) {
-        qCWarning(lcWlBufferDumper) << "Failed to read pixels from texture";
-        wlr_texture_destroy(texture);
+    const bool read = wlr_texture_read_pixels(texture.get(), &options);
+#ifdef ENABLE_VULKAN_RENDER
+    if (readbackAcquired) {
+        waylib_vk_texture_end_readback(renderer, texture.get());
+        // read_pixels waits for the copy, but the FOREIGN release above is a
+        // separate submission. A synchronous screenshot can be the final user
+        // of this buffer (mode switch, viewport teardown) with no next frame
+        // to retire the imported image. Finish only this explicit dump path.
+        if (vkQueueWaitIdle(waylib_vk_renderer_get_queue(renderer)) != VK_SUCCESS)
+            return DumpResult::ReadbackSyncFailed;
+    }
+#endif
+    if (!read) {
+        qCWarning(lcWlBufferDumper) << "Failed to read pixels from texture"
+                                    << "texture" << texture.get()
+                                    << "buffer" << buffer
+                                    << "format" << format
+                                    << "stride" << stride;
         return DumpResult::TextureReadFailed;
     }
-
-    wlr_texture_destroy(texture);
 
     return DumpResult::Success;
 }
 
-WBufferDumper::DumpResult WBufferDumper::dumpBufferToFile(wlr_buffer *buffer, 
+WBufferDumper::DumpResult WBufferDumper::dumpBufferToFile(wlr_buffer *buffer,
                                                           wlr_renderer *renderer,
                                                           const QString &filePath)
 {
@@ -87,6 +164,8 @@ QString WBufferDumper::dumpResultToString(DumpResult result)
         return "Unsupported pixel format";
     case DumpResult::SaveFailed:
         return "Failed to save image file";
+    case DumpResult::ReadbackSyncFailed:
+        return "Failed to acquire Vulkan texture for readback";
     default:
         return "Unknown error";
     }

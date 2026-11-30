@@ -61,6 +61,22 @@ pkg_search_module(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
 pkg_search_module(XCB REQUIRED IMPORTED_TARGET xcb)
 pkg_search_module(EGL REQUIRED IMPORTED_TARGET egl)
 
+# WLR_HAVE_VULKAN_RENDERER comes from the wlroots_features set that
+# dde-wlroots.pc exports (see the block above) or from the parent project when
+# dde-wlroots is built in-tree. The Vulkan headers are pulled in by
+# <wlr_all.h> through <wlr/render/vulkan.h>, so the loader must be linkable
+# whenever the renderer is compiled in.
+if(WLR_HAVE_VULKAN_RENDERER)
+    find_package(Vulkan REQUIRED)
+    # The RenderBufferBlitter's direct backdrop path relies on
+    # QSGTexture::normalizedTextureSubRect() and the Qt 6.11 Vulkan offscreen
+    # render-pass self-dependency handling. Keep the requirement local to the
+    # Vulkan renderer: GLES2 and pixman builds keep their existing Qt minimum.
+    if(Qt6_VERSION VERSION_LESS 6.11)
+        message(FATAL_ERROR "The Vulkan renderer requires Qt >= 6.11")
+    endif()
+endif()
+
 find_package(TreelandProtocols REQUIRED)
 
 add_compile_definitions(WLR_PRIVATE=)
@@ -182,6 +198,7 @@ set(SOURCES
     utils/wcursorimage.cpp
     utils/wextimagecapturesourcev1impl.cpp
     utils/wbufferdumper.cpp
+    utils/wvulkantrace.cpp
 
     platformplugin/qwlrootsintegration.cpp
     platformplugin/qwlrootscreen.cpp
@@ -214,6 +231,8 @@ set(SOURCES
     protocols/wrelativepointermanagerv1.cpp
     protocols/woutputmanagerv1.cpp
     protocols/wextworkspacemanagerv1.cpp
+    protocols/wlinuxdmabufv1.cpp
+    protocols/wpresentation.cpp
     protocols/wextforeigntoplevellistv1.cpp
     protocols/wxdgdialogmanagerv1.cpp
     protocols/wsecuritycontextmanager.cpp
@@ -329,6 +348,10 @@ set(HEADERS
     protocols/WRelativePointerManagerV1
     protocols/woutputmanagerv1.h
     protocols/WOutputManagerV1
+    protocols/wlinuxdmabufv1.h
+    protocols/WLinuxDmabufV1
+    protocols/wpresentation.h
+    protocols/WPresentation
     protocols/wlayershell.h
     protocols/WLayerShell
     protocols/wextworkspacemanagerv1.h
@@ -345,6 +368,7 @@ set(HEADERS
 )
 
 set(PRIVATE_HEADERS
+    utils/private/wvulkantrace_p.h
     platformplugin/qwlrootsintegration.h
     platformplugin/qwlrootscreen.h
     platformplugin/qwlrootswindow.h
@@ -366,6 +390,8 @@ set(PRIVATE_HEADERS
     qtquick/private/wrenderbuffernode_p.h
     qtquick/private/wsurfaceitem_p.h
     qtquick/scenegraph/wsgbatchrenderer_p.h
+    qtquick/scenegraph/wsgdamage_p.h
+    qtquick/scenegraph/wsgdrawcallback_p.h
     qtquick/scenegraph/wsgrhivisualizer_p.h
     qtquick/scenegraph/wsgcontext_p.h
 
@@ -465,6 +491,13 @@ target_link_libraries(${TARGET}
         PkgConfig::XCB
         PkgConfig::EGL
 )
+
+if(WLR_HAVE_VULKAN_RENDERER)
+    target_link_libraries(${TARGET}
+        PRIVATE
+        Vulkan::Vulkan
+    )
+endif()
 
 target_link_libraries(${TARGET}
     PUBLIC

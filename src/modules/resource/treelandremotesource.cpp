@@ -156,6 +156,29 @@ QByteArray encodeImage(const QImage &image)
     return bytes;
 }
 
+// A disabled or invalidated output may have no completed buffer. The future
+// then carries an exception; never let it escape into the Qt event loop.
+void captureTexture(TreelandRemoteSource *source, WTextureProviderProvider *provider)
+{
+    if (!provider->outputRenderWindow()) {
+        Q_EMIT source->captureResult({});
+        return;
+    }
+    auto *watcher = new QFutureWatcher<QImage>(source);
+    auto *capturer = new WTextureCapturer(provider, watcher);
+    if (auto *owner = dynamic_cast<QObject *>(provider)) {
+        QObject::connect(owner, &QObject::destroyed, capturer, [capturer] {
+            // Detach the pending renderEnd callback before the provider dies.
+            delete capturer;
+        });
+    }
+    QObject::connect(watcher, &QFutureWatcher<QImage>::finished, source, [source, watcher] {
+        watcher->deleteLater();
+        Q_EMIT source->captureResult(watcher->isCanceled() ? QByteArray{} : encodeImage(watcher->result()));
+    });
+    watcher->setFuture(capturer->grabToImage().onFailed([] { return QImage{}; }));
+}
+
 // Recursively searches a QQuickItem subtree for the first surface content
 // item (a WTextureProviderProvider). Used as a fallback in captureWindow when
 // a surface's own findItemContent() returns null (e.g. menus/popups whose
@@ -1264,18 +1287,7 @@ void TreelandRemoteSource::captureOutput(QString outputName)
         return;
     }
 
-    // Async texture grab: start the GPU read-back and return immediately.
-    // The server main thread is never blocked; the encoded PNG bytes are
-    // delivered via the captureResult signal when the future completes.
-    auto *capturer = new WTextureCapturer(viewport);
-    auto *watcher = new QFutureWatcher<QImage>(this);
-    connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, capturer]() {
-        const QByteArray bytes = encodeImage(watcher->result());
-        capturer->deleteLater();
-        watcher->deleteLater();
-        Q_EMIT captureResult(bytes);
-    });
-    watcher->setFuture(capturer->grabToImage());
+    captureTexture(this, viewport);
 }
 
 void TreelandRemoteSource::captureWindow(qint64 id)
@@ -1295,16 +1307,7 @@ void TreelandRemoteSource::captureWindow(qint64 id)
         content = findContentInSubtree(surfaceItem);
 
     if (content) {
-        // Async texture grab — same pattern as captureOutput.
-        auto *capturer = new WTextureCapturer(content);
-        auto *watcher = new QFutureWatcher<QImage>(this);
-        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, capturer]() {
-            const QByteArray bytes = encodeImage(watcher->result());
-            capturer->deleteLater();
-            watcher->deleteLater();
-            Q_EMIT captureResult(bytes);
-        });
-        watcher->setFuture(capturer->grabToImage());
+        captureTexture(this, content);
     } else {
         // Fallback: ask QtQuick to rasterise the whole item subtree into an
         // offscreen texture. This is also async — the ready signal fires

@@ -170,8 +170,9 @@ class Q_DECL_HIDDEN SGTextureProviderNode : public QObject, public QSGNode
 {
     Q_OBJECT
 public:
-    SGTextureProviderNode()
-        : m_tp(nullptr)
+    explicit SGTextureProviderNode(WQuickTextureProxy *owner)
+        : m_owner(owner)
+        , m_tp(nullptr)
         , m_image(nullptr)
     {
 
@@ -188,8 +189,10 @@ public:
 
         m_tp = tp;
         onTextureChanged();
-        connect(tp, &QSGTextureProvider::textureChanged,
-                this, &SGTextureProviderNode::onTextureChanged, Qt::DirectConnection);
+        if (tp) {
+            connect(tp, &QSGTextureProvider::textureChanged,
+                    this, &SGTextureProviderNode::onTextureChanged, Qt::DirectConnection);
+        }
     }
 
     inline QSGTextureProvider *textureProvider() const {
@@ -202,8 +205,13 @@ public:
         appendChildNode(image);
         image->setFlag(QSGNode::OwnedByParent);
         if (m_tp) {
-            m_image->setTexture(m_tp->texture());
-            Q_ASSERT(m_image->texture());
+            auto texture = m_tp->texture();
+            if (texture) {
+                m_image->setTexture(texture);
+            } else {
+                delete m_image;
+                m_image = nullptr;
+            }
         }
     }
 
@@ -219,13 +227,21 @@ private:
         auto texture = m_tp ? m_tp->texture() : nullptr;
 
         if (texture) {
-            m_image->setTexture(m_tp->texture());
+            m_image->setTexture(texture);
+            m_image->markDirty(QSGNode::DirtyMaterial);
+            if (m_owner && !m_owner->sourceRect().isValid())
+                m_image->setSourceRect(QRectF(QPointF(), texture->textureSize()));
         } else {
             delete m_image;
             m_image = nullptr;
+            // A mirror may lose its snapshot on frame abort or a session
+            // change. Re-enter updatePaintNode to observe the next valid one.
+            if (m_owner)
+                m_owner->update();
         }
     }
 
+    QPointer<WQuickTextureProxy> m_owner;
     QPointer<QSGTextureProvider> m_tp;
     QSGImageNode *m_image;
 };
@@ -265,14 +281,14 @@ QSGNode *WQuickTextureProxy::updatePaintNode(QSGNode *old, QQuickItem::UpdatePai
     }
 
     auto node = static_cast<SGTextureProviderNode*>(old);
-    if (Q_UNLIKELY(!node)) {
-        node = new SGTextureProviderNode();
-        node->setImageNode(window()->createImageNode());
-    } else if (Q_UNLIKELY(!node->image())) {
-        node->setImageNode(window()->createImageNode());
-    }
+    if (Q_UNLIKELY(!node))
+        node = new SGTextureProviderNode(this);
 
+    // The previous provider may have lost its snapshot. Rebind first so it
+    // cannot immediately delete the replacement image for the new source.
     node->setTextureProvider(tp);
+    if (Q_UNLIKELY(!node->image()))
+        node->setImageNode(window()->createImageNode());
     QSGImageNode *imageNode = node->image();
     Q_ASSERT(imageNode);
 

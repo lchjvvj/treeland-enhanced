@@ -56,14 +56,19 @@ context，完整步骤如下。
 6. 客户端发送 `capture()`。协议 roundtrip 确认生产 `onCapture()` 与 selector
    `doneSelection()` 已执行；fixture 调用真实 `WOutputRenderWindow::render()`。
    `renderEnd` 驱动 `CaptureSource::createImage()`，由 `WTextureCapturer` 读取所选
-   `WSurfaceItemContent` 的生产纹理。
+   `WSurfaceItemContent` 的生产纹理。Vulkan 从对应的 wlroots 缓冲同步读回。
 7. 客户端收到 `treeland_capture_frame_v1.buffer(format, 64, 64, 256)` 后，以该
    format 创建自己的 `wl_shm` 目标 buffer，发送 `frame.copy(buffer)`。生产
-   `CaptureSource::copyBuffer()` 把 image 写入此 buffer，并发送 `buffer_done` 与
-   `ready`。
+   `buffer_done` 结束格式通告。生产 `CaptureSource::copyBuffer()` 写入目标后，
+   `CaptureContextV1` 发送 `ready`。
 8. 客户端仅等待真实 `ready` 或 `failed` 事件。通过条件为：没有 `failed`、收到
    `buffer_done` 与 `ready`、目标为 `64×64`/stride `256`，且第一个像素按服务器
    宣告的 `ARGB8888` 或 `ABGR8888` 格式解码后为 RGBA `(255,0,0,255)`。
+
+`test_treeland_capture_desktop_v1_short_buffer` 复用以上流程，保持完整分配和 256 字节
+行距，声明宽度为 63。客户端必须只收到一次 `failed`、不收到 `ready`，并在
+roundtrip 后检查整块目标内存均未改变。成功和失败两项都要求目标 buffer 在
+roundtrip 前收到一次 `wl_buffer.release`，确保 `copy` 没有留下锁。
 
 已证明的完整数据流为：
 

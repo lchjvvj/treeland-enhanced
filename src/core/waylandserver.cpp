@@ -75,6 +75,8 @@
 #include <wremotesubsurfacemanagerv1.h>
 #include <wrenderhelper.h>
 #include <WOutput>
+#include <WLinuxDmabufV1>
+#include <WPresentation>
 #include <WServer>
 #include <WXdgOutput>
 #include <wayland-util.h>
@@ -133,10 +135,14 @@ WaylandServer::WaylandServer(QObject *parent)
     m_rootSurfaceContainer->setFocusPolicy(Qt::StrongFocus);
 
     m_focusController = new FocusController(this);
+    connect(m_sessionManager, &SessionManager::sessionChanged,
+            m_renderWindow, &WOutputRenderWindow::invalidateOutputContents);
     connect(m_sessionManager, &SessionManager::sessionChanged, this, &WaylandServer::activeSessionChanged);
     connect(m_sessionManager, &SessionManager::sessionChanged, this, &WaylandServer::desktopChanged);
 
     m_lockScreenManager = new LockScreenManager(this);
+    connect(m_lockScreenManager, &LockScreenManager::sessionLockStateRequested,
+            m_renderWindow, &WOutputRenderWindow::invalidateOutputContents);
     connect(m_lockScreenManager, &LockScreenManager::lockScreenAvailableChanged,
             this, &WaylandServer::lockScreenAvailableChanged);
     m_surfaceProtocols = new SurfaceProtocolController(this);
@@ -703,12 +709,47 @@ void WaylandServer::initializeRendering()
         qCFatal(lcTlCore) << "Failed to create allocator";
     }
 
-    if (!wlr_renderer_init_wl_display(m_renderer.get(), m_server->handle())) {
-        qCFatal(lcTlCore) << "Failed to initialize renderer wl_display";
+    const bool vulkanRenderer =
+        WRenderHelper::getGraphicsApi() == QSGRendererInterface::Vulkan;
+    const bool nativeVulkan = WRenderHelper::isVulkanRenderer(m_renderer.get());
+    if (vulkanRenderer && !nativeVulkan) {
+        qCFatal(lcTlCore) << "The selected Qt graphics API is Vulkan, but wlroots created a non-Vulkan renderer";
     }
+    if (!vulkanRenderer && nativeVulkan) {
+        qCFatal(lcTlCore) << "wlroots created a Vulkan renderer, but the selected Qt graphics API is not Vulkan";
+    }
+    if (vulkanRenderer) {
+        // Drop only the formats the Qt wrapper cannot sample (YUV) before
+        // wl_shm and linux-dmabuf hand the sets to clients. Every other
+        // format is wrapped with an exact image view, and removing one is not
+        // neutral for clients: a rejected buffer makes the client fail at
+        // create_immed and some (Waydroid's HWC) abort() on it.
+        if (!WRenderHelper::restrictVulkanTextureFormats(m_renderer.get()))
+            qCWarning(lcTlCore) << "Continuing with the unfiltered Vulkan texture format set";
 
-    if (!wlr_drm_create(m_server->handle(), m_renderer.get())) {
-        qCCritical(lcTlCore) << "Failed to create DRM lease manager";
+        if (!wlr_renderer_init_wl_shm(m_renderer.get(), m_server->handle()))
+            qCFatal(lcTlCore) << "Failed to initialize wl_shm for Vulkan renderer";
+
+        m_server->attach<WLinuxDmabufV1>(m_renderer.get());
+        auto *presentation = m_server->attach<WPresentation>(m_backend->handle());
+        m_renderWindow->setPresentation(presentation);
+
+        // The legacy wl_drm global only advertises implicit-modifier
+        // (DRM_FORMAT_MOD_INVALID) buffers. The Vulkan renderer's dmabuf
+        // format set is built exclusively from VkDrmFormatModifierProperties,
+        // so it never contains the implicit modifier and wl_drm could never
+        // hand out a usable buffer. Skip it unconditionally instead of testing
+        // a condition that cannot hold; XWayland uses the linux-dmabuf DRI3
+        // path with this renderer.
+        qCInfo(lcTlCore) << "Skipping legacy wl_drm global: the Vulkan renderer "
+                            "only supports explicit DMA-BUF modifiers";
+    } else {
+        if (!wlr_renderer_init_wl_display(m_renderer.get(), m_server->handle())) {
+            qCFatal(lcTlCore) << "Failed to initialize renderer wl_display";
+        }
+        if (!wlr_drm_create(m_server->handle(), m_renderer.get())) {
+            qCCritical(lcTlCore) << "Failed to create DRM lease manager";
+        }
     }
 
     m_compositor = wlr_compositor_create(m_server->handle(), 6, m_renderer.get());

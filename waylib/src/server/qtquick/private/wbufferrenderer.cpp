@@ -4,18 +4,23 @@
 #include <wscopedvalue.h>
 #include <wpointer.h>
 #include "wbufferrenderer_p.h"
+#include "wsgdamage_p.h"
 #include "wayliblogging.h"
 #include "wrenderhelper.h"
+#include "wrenderbufferblitter.h"
 #include "wqmlhelper_p.h"
+#include "woutputviewport_p.h"
 #include "wtools.h"
 #include "wsgtextureprovider.h"
 #include "private/wprivateaccessor_p.h"
 #include "wsgbatchrenderer_p.h"
+#include "utils/private/wvulkantrace_p.h"
 
 #include <wlr_all.h>
 
 #include <QSGImageNode>
 #include <QSGSimpleRectNode>
+#include <QVarLengthArray>
 
 #include <private/qsgsoftwarerenderer_p.h>
 #include <private/qsgsoftwarerenderablenodeupdater_p.h>
@@ -33,6 +38,10 @@
 #include <pixman.h>
 #include <drm_fourcc.h>
 #include <xf86drm.h>
+
+#if QT_VERSION < QT_VERSION_CHECK(6, 12, 0)
+#error "Waylib requires Qt 6.12 or newer"
+#endif
 
 using QSGAbsSoftRenderer_NodesMap = QHash<QSGNode*, QSGSoftwareRenderableNode*>;
 W_DECLARE_PRIVATE_MEMBER(QSGAbsSoftRenderer_m_nodes_tag, QSGAbstractSoftwareRenderer, m_nodes, QSGAbsSoftRenderer_NodesMap);
@@ -52,11 +61,7 @@ inline static WImageRenderTarget *getImageFrom(const QQuickRenderTarget &rt)
 
 static const wlr_drm_format *pickFormat(wlr_renderer *renderer, uint32_t format)
 {
-    auto r = renderer;
-    if (!r->impl->get_render_formats) {
-        return nullptr;
-    }
-    const wlr_drm_format_set *format_set = r->impl->get_render_formats(r);
+    const auto *format_set = WRenderHelper::renderFormats(renderer);
     if (!format_set)
         return nullptr;
 
@@ -80,6 +85,61 @@ static void applyTransform(QSGSoftwareRenderer *renderer, const QTransform &t)
     }
 }
 
+// A scanout DMA-BUF may still belong to the display or have been acquired for
+// the next frame. Never import it a second time as a sampled Vulkan image.
+// A mirror keeps its own QRhi image on the same queue. Copy before the foreign
+// release and let QRhi order subsequent sampling, including on a slower output.
+class Q_DECL_HIDDEN VulkanMirrorProvider final : public QSGTextureProvider
+{
+public:
+    VulkanMirrorProvider()
+    {
+        image.setOwnsTexture(false);
+        image.setHasAlphaChannel(false);
+    }
+
+    ~VulkanMirrorProvider() override { reset(); }
+    QSGTexture *texture() const override { return copy ? &image : nullptr; }
+
+    void reset()
+    {
+        if (!copy)
+            return;
+        image.setTexture(nullptr);
+        std::exchange(copy, nullptr)->deleteLater();
+        Q_EMIT textureChanged();
+    }
+
+    bool publish(QRhiCommandBuffer *cb, QRhiTexture *src)
+    {
+        if (!src || !src->flags().testFlag(QRhiTexture::UsedAsTransferSource)
+            || src->sampleCount() != 1)
+            return false;
+        auto *rhi = src->rhi();
+        const auto flags = src->flags() & QRhiTexture::sRGB;
+        if (!copy || copy->rhi() != rhi || copy->pixelSize() != src->pixelSize()
+            || copy->format() != src->format() || copy->flags() != flags) {
+            std::unique_ptr<QRhiTexture> next(rhi->newTexture(src->format(), src->pixelSize(), 1, flags));
+            if (!next->create())
+                return false;
+            image.setTexture(next.get());
+            image.setTextureSize(next->pixelSize());
+            if (copy)
+                copy->deleteLater();
+            copy = next.release();
+        }
+        auto *updates = rhi->nextResourceUpdateBatch();
+        updates->copyTexture(copy, src);
+        cb->resourceUpdate(updates);
+        Q_EMIT textureChanged();
+        return true;
+    }
+
+private:
+    mutable QSGPlainTexture image;
+    QRhiTexture *copy = nullptr;
+};
+
 WBufferRenderer::WBufferRenderer(QQuickItem *parent)
     : QQuickItem(parent)
     , m_cacheBuffer(true)
@@ -102,8 +162,59 @@ WBufferRenderer::~WBufferRenderer()
 {
     cleanTextureProvider();
     resetSources();
+    cleanupRetiredResources(true);
 
     delete m_renderHelper;
+}
+
+void WBufferRenderer::retireSwapchain(wlr_swapchain *swapchain, bool defer)
+{
+    if (!swapchain)
+        return;
+
+    if (!defer) {
+        wlr_swapchain_destroy(swapchain);
+        return;
+    }
+
+    // The old swapchain owns every wlroots buffer that was cached for it. A
+    // size change already resets WRenderHelper's cache through setSize(), but
+    // a format-only change does not. Retire the cached BufferData here so the
+    // QRhi image views are destroyed (and their deferred release queued) while
+    // the old swapchain's VkImages are still alive.
+    if (m_renderHelper)
+        m_renderHelper->invalidateRenderBuffers();
+
+    m_retiredSwapchains.append(swapchain);
+}
+
+void WBufferRenderer::cleanupRetiredResources(bool force)
+{
+    if (m_renderHelper)
+        m_renderHelper->cleanupRetiredRenderResources(force);
+
+    // QRhi defers native image-view release to the next
+    // executeDeferredReleases(), and Qt 6.12 submits without waiting. Destroy
+    // the swapchain only after the slot that
+    // last used it has completed and QRhi released the image views that
+    // aliased its buffers. cleanupRetiredRenderResources() above queued the
+    // BufferData first, so its wlroots buffer locks are dropped before these
+    // swapchain destructors run.
+    QRhi *rhi = window() ? window()->rhi() : nullptr;
+    if (rhi && rhi->backend() == QRhi::Vulkan) {
+        for (auto *swapchain : std::as_const(m_retiredSwapchains)) {
+            if (!swapchain)
+                continue;
+            WRenderHelper::retireVulkanResource(
+                rhi, [swapchain] { wlr_swapchain_destroy(swapchain); });
+        }
+    } else {
+        for (auto *swapchain : std::as_const(m_retiredSwapchains)) {
+            if (swapchain)
+                wlr_swapchain_destroy(swapchain);
+        }
+    }
+    m_retiredSwapchains.clear();
 }
 
 WOutput *WBufferRenderer::output() const
@@ -115,6 +226,7 @@ void WBufferRenderer::setOutput(WOutput *output)
 {
     if (m_output == output)
         return;
+    invalidateOutput();
     m_output = output;
     markSceneDirty();
 }
@@ -137,23 +249,25 @@ QList<QQuickItem*> WBufferRenderer::sourceList() const
 
 void WBufferRenderer::setSourceList(QList<QQuickItem*> sources, bool hideSource)
 {
-    bool changed = sources.size() != m_sourceList.size() || m_hideSource != hideSource;
-    if (!changed) {
-        for (int i = 0; i < sources.size(); ++i) {
-            if (sources.at(i) != m_sourceList.at(i).source) {
-                changed = true;
-                break;
-            }
-        }
+    // Software layer assignment can add or drop the second source after the
+    // primary has already drawn. Keep its renderer, shadow tree and buffers.
+    qsizetype common = 0;
+    if (m_hideSource == hideSource) {
+        while (common < sources.size() && common < m_sourceList.size()
+               && sources.at(common) == m_sourceList.at(common).source)
+            ++common;
     }
-
-    if (!changed)
+    if (common == sources.size() && common == m_sourceList.size())
         return;
 
-    resetSources();
+    while (m_sourceList.size() > common) {
+        destroySource(m_sourceList.size() - 1);
+        m_sourceList.removeLast();
+    }
     m_hideSource = hideSource;
 
-    for (auto s : std::as_const(sources)) {
+    for (auto i = common; i < sources.size(); ++i) {
+        auto *s = sources.at(i);
         m_sourceList.append({s, nullptr});
 
         if (isRootItem(s))
@@ -259,18 +373,26 @@ wlr_buffer *WBufferRenderer::currentBuffer() const
 
 wlr_buffer *WBufferRenderer::lastBuffer() const
 {
-    return m_lastBuffer;
+    return m_outputShadow ? m_outputShadow->lastBuffer() : m_lastBuffer.get();
 }
 
 QRhiTexture *WBufferRenderer::currentRenderTarget() const
 {
-    if (!state.sgRenderTarget.rt)
+    auto renderTarget = state.activeSgRenderTarget.rt
+                        ? state.activeSgRenderTarget.rt
+                        : state.sgRenderTarget.rt;
+    if (!renderTarget)
         return nullptr;
-    auto textureRT = static_cast<QRhiTextureRenderTarget*>(state.sgRenderTarget.rt);
+    auto textureRT = static_cast<QRhiTextureRenderTarget*>(renderTarget);
     auto colorAttachment = textureRT->description().colorAttachmentAt(0);
     if (!colorAttachment)
         return nullptr;
     return colorAttachment->texture();
+}
+
+QRhiRenderTarget *WBufferRenderer::currentVulkanBackdropResumeTarget() const
+{
+    return state.vulkanBackdropResumeSgRenderTarget.rt;
 }
 
 bool WBufferRenderer::isColorPreserved() const
@@ -295,10 +417,58 @@ bool WBufferRenderer::isTextureProvider() const
 
 QSGTextureProvider *WBufferRenderer::textureProvider() const
 {
+    if (isPrimaryOutputRendererForVulkan()) {
+        if (!m_mirrorProvider)
+            m_mirrorProvider = std::make_unique<VulkanMirrorProvider>();
+        return m_mirrorProvider.get();
+    }
     return wTextureProvider();
 }
 
+QSGTextureProvider *WBufferRenderer::outputTextureProvider() const
+{
+    if (isPrimaryOutputRendererForVulkan())
+        return textureProvider();
+    return ensureProvider(m_outputProvider);
+}
+
+void WBufferRenderer::setMirrorSource(bool enabled)
+{
+    m_mirrorSource = enabled;
+    if (!enabled && !shouldCacheBuffer() && m_outputProvider)
+        m_outputProvider->setBuffer(nullptr);
+    if (!enabled && m_mirrorProvider)
+        m_mirrorProvider->reset();
+}
+
+bool WBufferRenderer::mirrorReady() const
+{
+    if (isPrimaryOutputRendererForVulkan())
+        return m_mirrorProvider && m_mirrorProvider->texture();
+    return m_outputProvider && m_outputProvider->texture()
+        && (!window()->rhi() || m_outputProvider->hasTexture());
+}
+
+void WBufferRenderer::invalidateOutput()
+{
+    m_outputShadow = nullptr;
+    m_lastBuffer = nullptr;
+    if (m_textureProvider)
+        m_textureProvider->setBuffer(nullptr);
+    if (m_outputProvider)
+        m_outputProvider->setBuffer(nullptr);
+    if (m_mirrorProvider)
+        m_mirrorProvider->reset();
+}
+
 WSGTextureProvider *WBufferRenderer::wTextureProvider() const
+{
+    if (isPrimaryOutputRendererForVulkan())
+        return nullptr;
+    return ensureProvider(m_textureProvider);
+}
+
+WSGTextureProvider *WBufferRenderer::ensureProvider(std::unique_ptr<WSGTextureProvider> &provider) const
 {
     auto w = qobject_cast<WOutputRenderWindow*>(window());
     auto d = QQuickItemPrivate::get(this);
@@ -307,12 +477,32 @@ WSGTextureProvider *WBufferRenderer::wTextureProvider() const
         return nullptr;
     }
 
-    if (!m_textureProvider) {
-        m_textureProvider.reset(new WSGTextureProvider(w));
-        m_textureProvider->setBuffer(m_lastBuffer);
+    if (!provider) {
+        provider = std::make_unique<WSGTextureProvider>(w);
+        if (shouldCacheBuffer() && !currentBuffer())
+            provider->setBuffer(&provider == &m_outputProvider ? lastBuffer() : m_lastBuffer.get());
     }
 
-    return m_textureProvider.get();
+    return provider.get();
+}
+
+bool WBufferRenderer::isPrimaryOutputRendererForVulkan() const
+{
+    auto wd = window() ? QQuickWindowPrivate::get(window()) : nullptr;
+    if (!wd || !wd->rhi || wd->rhi->backend() != QRhi::Vulkan)
+        return false;
+
+    return isOutputRenderer();
+}
+
+bool WBufferRenderer::isOutputRenderer() const
+{
+    auto viewport = qobject_cast<WOutputViewport *>(parentItem());
+    if (!viewport)
+        return false;
+
+    auto vd = WOutputViewportPrivate::get(viewport);
+    return vd && vd->attached && vd->bufferRenderer == this;
 }
 
 QTransform WBufferRenderer::inputMapToOutput(const QRectF &sourceRect, const QRectF &targetRect,
@@ -320,25 +510,10 @@ QTransform WBufferRenderer::inputMapToOutput(const QRectF &sourceRect, const QRe
 {
     Q_ASSERT(pixelSize.isValid());
 
-    QTransform t;
-    const auto outputSize = QSizeF(pixelSize) / devicePixelRatio;
-
-    if (sourceRect.isValid())
-        t.translate(-sourceRect.x(), -sourceRect.y());
-    if (targetRect.isValid())
-        t.translate(targetRect.x(), targetRect.y());
-
-    if (sourceRect.isValid()) {
-        t.scale(outputSize.width() / sourceRect.width(),
-                outputSize.height() / sourceRect.height());
-    }
-
-    if (targetRect.isValid()) {
-        t.scale(targetRect.width() / outputSize.width(),
-                targetRect.height() / outputSize.height());
-    }
-
-    return t;
+    if (pixelSize.isEmpty() || !(devicePixelRatio > 0))
+        return {};
+    return WSGBatchRenderer::PixelMap(pixelSize, devicePixelRatio, sourceRect, targetRect)
+        .sourceToTarget(devicePixelRatio);
 }
 
 bool WBufferRenderer::beginRender(wlr_buffer *renderTarget, qreal devicePixelRatio,
@@ -349,15 +524,70 @@ bool WBufferRenderer::beginRender(wlr_buffer *renderTarget, qreal devicePixelRat
     Q_ASSERT(m_output);
 
     Q_EMIT beforeRendering();
+    if (!m_output)
+        return false;
 
     return beginRenderImpl(wlr_buffer_lock(renderTarget),
                            QSize(renderTarget->width, renderTarget->height),
                            devicePixelRatio, flags, mode);
 }
 
+static QSGRenderTarget toRhiSgRenderTarget(QQuickWindowPrivate *wd, const QQuickRenderTarget &rt);
+
+static void collectActiveSourceItems(QQuickItem *root, WActiveSourceItems *result)
+{
+    if (!root)
+        return;
+
+    // Only test for blitters when at least one exists; the texture-provider
+    // side always has to be collected.
+    const bool checkBlitters = WRenderBufferBlitter::liveCount() > 0;
+
+    // An effectively invisible item hides its whole subtree, so a single
+    // effective-visibility check per item is exhaustive. childItems is used
+    // instead of paintOrderChildItems() because only existence matters here
+    // and paintOrderChildItems() returns a QList by value.
+    QVarLengthArray<QQuickItem *, 64> items;
+    items.append(root);
+    while (!items.isEmpty()) {
+        auto *item = items.last();
+        items.removeLast();
+        if (!item)
+            continue;
+
+        const bool active = item->isVisible();
+        if (active
+            && item->flags().testFlag(QQuickItem::ItemHasContents)
+            && item->isTextureProvider()) {
+            auto *provider = qobject_cast<WSGTextureProvider *>(item->textureProvider());
+            if (provider && !result->textureProviders.contains(provider))
+                result->textureProviders.append(provider);
+        }
+        if (active
+            && !result->hasRenderBufferBlitter
+            && checkBlitters
+            && item->opacity() > 0.0
+            && item->width() > 0.0
+            && item->height() > 0.0
+            && qobject_cast<WRenderBufferBlitter *>(item)) {
+            result->hasRenderBufferBlitter = true;
+        }
+
+        // isVisible() is the effective visibility, so nothing below an
+        // invisible item can be active: skip its whole subtree instead of
+        // walking (and re-checking) it every frame.
+        if (!active)
+            continue;
+
+        const auto &children = QQuickItemPrivate::get(item)->childItems;
+        for (auto child = children.crbegin(); child != children.crend(); ++child)
+            items.append(*child);
+    }
+}
+
 wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePixelRatio,
                                         uint32_t format, RenderFlags flags,
-                                        WGlobal::ColorLoadPolicy mode)
+                                        WGlobal::ColorLoadPolicy mode, const wlr_output_state *pending)
 {
     Q_ASSERT(!state.buffer);
     Q_ASSERT(m_output);
@@ -366,6 +596,11 @@ wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePix
         return nullptr;
 
     Q_EMIT beforeRendering();
+    if (!m_output)
+        return nullptr;
+
+    auto wd = QQuickWindowPrivate::get(window());
+    const bool deferRelease = wd->rhi && wd->rhi->backend() == QRhi::Vulkan;
 
     // configure swapchain
     if (flags.testFlag(RenderFlag::DontConfigureSwapchain)) {
@@ -377,6 +612,8 @@ wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePix
 
         if (!m_swapchain || QSize(m_swapchain->width, m_swapchain->height) != pixelSize
             || m_swapchain->format.format != renderFormat->format) {
+            auto *oldSwapchain = m_swapchain.release();
+            retireSwapchain(oldSwapchain, deferRelease);
             m_swapchain.reset(wlr_swapchain_create(m_output->allocator(), pixelSize.width(), pixelSize.height(), renderFormat));
             if (!m_swapchain)
                 return nullptr;
@@ -385,7 +622,10 @@ wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePix
         // The configure helpers take a wlr_swapchain**; hand ownership out
         // temporarily and take it back (possibly a new swapchain) afterwards.
         wlr_swapchain *sc = m_swapchain.release();
-        bool ok = m_output->configureCursorSwapchain(pixelSize, format, &sc);
+        wlr_swapchain *replacedSwapchain = nullptr;
+        bool ok = m_output->configureCursorSwapchain(pixelSize, format, &sc,
+                                                     deferRelease ? &replacedSwapchain : nullptr);
+        retireSwapchain(replacedSwapchain, deferRelease);
         if (!ok) {
             m_swapchain.reset(sc);
             return nullptr;
@@ -393,8 +633,12 @@ wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePix
         m_swapchain.reset(sc);
     } else {
         wlr_swapchain *sc = m_swapchain.release();
+        wlr_swapchain *replacedSwapchain = nullptr;
         bool ok = m_output->configurePrimarySwapchain(pixelSize, format, &sc,
-                                                      !flags.testFlag(DontTestSwapchain));
+                                                      !flags.testFlag(DontTestSwapchain),
+                                                      deferRelease ? &replacedSwapchain : nullptr,
+                                                      pending);
+        retireSwapchain(replacedSwapchain, deferRelease);
         if (!ok) {
             m_swapchain.reset(sc);
             return nullptr;
@@ -416,19 +660,74 @@ wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePix
 bool WBufferRenderer::beginRenderImpl(wlr_buffer *buffer, const QSize &pixelSize, qreal devicePixelRatio,
                                       RenderFlags flags, WGlobal::ColorLoadPolicy mode)
 {
+    if (m_sourceList.isEmpty() || QSize(buffer->width, buffer->height) != pixelSize || pixelSize.isEmpty()
+        || !qIsFinite(devicePixelRatio) || devicePixelRatio <= 0) {
+        wlr_buffer_unlock(buffer);
+        return false;
+    }
+    auto wd = QQuickWindowPrivate::get(window());
+
     if (!m_renderHelper)
         m_renderHelper = new WRenderHelper(m_output->renderer());
     m_renderHelper->setSize(pixelSize);
 
-    auto wd = QQuickWindowPrivate::get(window());
     Q_ASSERT(wd->renderControl);
-    auto rt = m_renderHelper->acquireRenderTarget(wd->renderControl, buffer, mode);
+    const bool isVulkanRhi = wd->rhi && wd->rhi->backend() == QRhi::Vulkan;
+    bool requestVulkanBackdrop = false;
+    if (isVulkanRhi) {
+        // Only the primary's providers are stable from here to render().
+        // Plane assignment may replace any of the overlay proxies later.
+        WVulkanTrace::ScopedWork walkWork(WVulkanTrace::enabled() ? renderWindow() : nullptr,
+                                          WVulkanTrace::Work::SceneWalk);
+        auto *primary = m_sourceList.constFirst().source;
+        state.primarySource = {};
+        collectActiveSourceItems(isRootItem(primary) ? wd->contentItem : primary, &state.primarySource);
+        requestVulkanBackdrop = state.primarySource.hasRenderBufferBlitter;
+        if (WRenderBufferBlitter::liveCount()) {
+            for (qsizetype i = 1; !requestVulkanBackdrop && i < m_sourceList.size(); ++i) {
+                auto *source = m_sourceList.at(i).source;
+                WActiveSourceItems overlay;
+                collectActiveSourceItems(isRootItem(source) ? wd->contentItem : source, &overlay);
+                requestVulkanBackdrop = overlay.hasRenderBufferBlitter;
+            }
+        }
+    }
+
+    // No depth sorting does not imply no stencil: the final projection can
+    // turn a rectangular clip into a stencil mask. Query the source's own
+    // shadow tree, not the window renderer for a mirror or layer. Multiple
+    // sources share the attachment and may disagree, so keep it for those.
+    bool withDepthStencil = true;
+    if (isVulkanRhi) {
+        const auto *batchRenderer = m_sourceList.size() == 1
+            ? dynamic_cast<WSGBatchRenderer::Renderer *>(ensureRenderer(0, wd->context))
+            : nullptr;
+        if (batchRenderer)
+            withDepthStencil = batchRenderer->needsDepthStencil();
+        if (WVulkanTrace::enabled()) {
+            qCDebug(lcWlBufferRenderer).noquote()
+                << QStringLiteral("VKTRACE event=depth-decision renderer=%1 primary=%2 sources=%3 requestBackdrop=%4 usesDepth=%5 withDepth=%6")
+                       .arg(quintptr(this), 0, 16)
+                       .arg(isPrimaryOutputRendererForVulkan())
+                       .arg(m_sourceList.size())
+                       .arg(requestVulkanBackdrop)
+                       .arg(batchRenderer ? int(batchRenderer->usesDepthBuffer()) : -1)
+                       .arg(withDepthStencil);
+        }
+    }
+
+    auto rt = m_renderHelper->acquireRenderTarget(
+        wd->renderControl, buffer, mode, requestVulkanBackdrop, withDepthStencil);
     if (rt.isNull()) {
         wlr_buffer_unlock(buffer);
         return false;
     }
+    auto vulkanBackdropResumeRenderTarget = requestVulkanBackdrop
+        ? m_renderHelper->vulkanBackdropResumeRenderTarget(buffer)
+        : QQuickRenderTarget {};
+    const bool vulkanBackdropActive = requestVulkanBackdrop
+        && !vulkanBackdropResumeRenderTarget.isNull();
 
-    // For software renderer, update the dirty parts relative to the last paint device.
     WPixmanRegion damage;
     wlr_damage_ring_rotate_buffer(m_damageRing.get(), buffer, damage);
     state.dirty = WTools::fromPixmanRegion(damage);
@@ -447,11 +746,7 @@ bool WBufferRenderer::beginRenderImpl(wlr_buffer *buffer, const QSize &pixelSize
     } else {
         state.dirty = QRegion();
 
-        Q_ASSERT(rtd->type == QQuickRenderTargetPrivate::Type::RhiRenderTarget);
-        sgRT.rt = rtd->u.rhiRt;
-        sgRT.cb = wd->redirect.commandBuffer;
-        Q_ASSERT(sgRT.cb);
-        sgRT.rpDesc = rtd->u.rhiRt->renderPassDescriptor();
+        sgRT = toRhiSgRenderTarget(wd, rt.rt());
 
 #ifndef QT_NO_OPENGL
         if (wd->rhi->backend() == QRhi::OpenGLES2) {
@@ -471,20 +766,64 @@ bool WBufferRenderer::beginRenderImpl(wlr_buffer *buffer, const QSize &pixelSize
     state.buffer.reset(buffer);
     state.renderTarget = rt;
     state.sgRenderTarget = sgRT;
+    state.activeSgRenderTarget = sgRT;
+    if (isVulkanRhi) {
+        state.vulkanBackdropActive = vulkanBackdropActive;
+        state.preserveRenderTarget = m_renderHelper->preserveRenderTarget(
+            buffer, vulkanBackdropActive);
+        if (!state.preserveRenderTarget.isNull()) {
+            auto preserveRtd = QQuickRenderTargetPrivate::get(&state.preserveRenderTarget);
+            if (preserveRtd->type == QQuickRenderTargetPrivate::Type::RhiRenderTarget)
+                state.preserveSgRenderTarget = toRhiSgRenderTarget(wd, state.preserveRenderTarget);
+        }
+        state.vulkanBackdropResumeRenderTarget = vulkanBackdropResumeRenderTarget;
+        if (!state.vulkanBackdropResumeRenderTarget.isNull()) {
+            auto resumeRtd = QQuickRenderTargetPrivate::get(
+                &state.vulkanBackdropResumeRenderTarget);
+            if (resumeRtd->type == QQuickRenderTargetPrivate::Type::RhiRenderTarget) {
+                state.vulkanBackdropResumeSgRenderTarget = toRhiSgRenderTarget(
+                    wd, state.vulkanBackdropResumeRenderTarget);
+            }
+        }
+        state.renderBufferReleasedForCache = false;
+    }
+
+    if (isVulkanRhi && WVulkanTrace::enabled()) {
+        qCDebug(lcWlBufferRenderer).noquote()
+            << QStringLiteral("VKTRACE event=blitter-target-select renderer=%1 buffer=%2 requested=%3 active=%4 main=%5 preserveColor=%6 resume=%7")
+                   .arg(quintptr(this), 0, 16)
+                   .arg(quintptr(buffer), 0, 16)
+                   .arg(requestVulkanBackdrop)
+                   .arg(vulkanBackdropActive)
+                   .arg(quintptr(state.sgRenderTarget.rt), 0, 16)
+                   .arg(quintptr(state.preserveSgRenderTarget.rt), 0, 16)
+                   .arg(quintptr(state.vulkanBackdropResumeSgRenderTarget.rt), 0, 16);
+    }
 
     return true;
 }
 
-inline static QRect scaleToRect(const QRectF &s, qreal scale) {
-    return QRect((s.topLeft() * scale).toPoint(),
-                 (s.size() * scale).toSize());
+static QSGRenderTarget toRhiSgRenderTarget(QQuickWindowPrivate *wd, const QQuickRenderTarget &rt)
+{
+    auto rtd = QQuickRenderTargetPrivate::get(&rt);
+    Q_ASSERT(rtd->type == QQuickRenderTargetPrivate::Type::RhiRenderTarget);
+
+    QSGRenderTarget sgRT;
+    sgRT.rt = rtd->u.rhiRt;
+    sgRT.cb = wd->redirect.commandBuffer;
+    Q_ASSERT(sgRT.cb);
+    sgRT.rpDesc = rtd->u.rhiRt->renderPassDescriptor();
+    return sgRT;
 }
 
-void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
-                             const QRectF &sourceRect, const QRectF &targetRect)
+bool WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
+                             const QRectF &sourceRect, const QRectF &targetRect,
+                             std::optional<bool> preserveColorContentsOverride)
 {
     Q_ASSERT(state.buffer);
 
+    if (sourceIndex < 0 || sourceIndex >= m_sourceList.size())
+        return false;
     const auto &source = m_sourceList.at(sourceIndex);
     QSGRenderer *renderer = ensureRenderer(sourceIndex, state.context);
     auto wd = QQuickWindowPrivate::get(window());
@@ -493,6 +832,21 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
     state.renderer = renderer;
     state.batchRenderer = dynamic_cast<WSGBatchRenderer::Renderer*>(renderer);
     state.worldTransform = renderMatrix;
+    bool preserveColorContents = preserveColorContentsOverride.value_or(
+        state.renderTarget.colorPreserved());
+    auto activeRenderTarget = state.renderTarget.rt();
+    auto activeSgRenderTarget = state.sgRenderTarget;
+    const bool isVulkanRhi = wd->rhi && wd->rhi->backend() == QRhi::Vulkan;
+    if (isVulkanRhi && preserveColorContents && state.preserveSgRenderTarget.rt) {
+        activeRenderTarget = state.preserveRenderTarget;
+        activeSgRenderTarget = state.preserveSgRenderTarget;
+        qCDebug(lcWlBufferRenderer) << "Using Vulkan preserve render target for render pass"
+                                    << "renderer" << this
+                                    << "sourceIndex" << sourceIndex
+                                    << "buffer" << state.buffer.get()
+                                    << "renderTarget" << activeSgRenderTarget.rt;
+    }
+    state.activeSgRenderTarget = activeSgRenderTarget;
     // The renderer should always receive the window's DPR (Device Pixel Ratio)
     // because, regardless of the DPR used for rendering, all resources within
     // a window are loaded based on the window's own DPR.
@@ -515,24 +869,24 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
     // are always consistent. Otherwise, some Items might render incorrectly.
     renderer->setDevicePixelRatio(window()->effectiveDevicePixelRatio());
     renderer->setDeviceRect(QRect(QPoint(0, 0), state.pixelSize));
-    renderer->setRenderTarget(state.sgRenderTarget);
-    const auto viewportRect = scaleToRect(targetRect, devicePixelRatio);
+    renderer->setRenderTarget(activeSgRenderTarget);
+    const WSGBatchRenderer::PixelMap pixels(state.pixelSize, devicePixelRatio, sourceRect,
+                                            targetRect, activeRenderTarget.mirrorVertically());
+    const auto viewportRect = pixels.viewport;
+    if (!WSGBatchRenderer::PixelMap::finite(sourceRect)
+        || !WSGBatchRenderer::PixelMap::finite(targetRect) || viewportRect.isEmpty()
+        || (activeSgRenderTarget.rt && activeSgRenderTarget.rt->pixelSize() != state.pixelSize))
+        return false;
+    if (!isVulkanRhi || state.vulkanBackdropActive)
+        state.sourceToPixels = pixels.sourceToTarget();
 
     auto softwareRenderer = dynamic_cast<QSGSoftwareRenderer*>(renderer);
-    const bool isVulkanRhi = wd->rhi && wd->rhi->backend() == QRhi::Vulkan;
     { // before render
         if (softwareRenderer) {
             // Avoid do clear before paint, for the software renderer this
             // work is expensive.
-            const bool clearColor = !state.renderTarget.colorPreserved();
-#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+            const bool clearColor = !preserveColorContents;
             softwareRenderer->setClearColorEnabled(clearColor);
-#else
-            auto bn = softwareRenderer->renderableNode(W_PRIVATE_MEMBER(*softwareRenderer, QSGAbsSoftRenderer_m_background_tag{}));
-            if (bn) {
-                W_PRIVATE_MEMBER(*bn, QSGSoftRenderableNode_m_opacity_tag{}) = clearColor ? 1 : 0;
-            }
-#endif
             if (!state.dirty.isEmpty()) {
                 W_PRIVATE_MEMBER(*softwareRenderer, QSGAbsSoftRenderer_m_dirtyRegion_tag{}) += state.dirty;
                 state.dirty = QRegion();
@@ -540,8 +894,7 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
 
             // because software renderer don't supports viewportRect,
             // so use transform to simulation.
-            const auto mapTransform = inputMapToOutput(sourceRect, targetRect,
-                                                       state.pixelSize, state.devicePixelRatio);
+            const auto mapTransform = pixels.sourceToTarget(devicePixelRatio);
             if (!mapTransform.isIdentity())
                 state.worldTransform = mapTransform * state.worldTransform;
             state.worldTransform.optimize();
@@ -567,21 +920,11 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
             state.worldTransform.optimize();
 
             bool flipY = wd->rhi ? !wd->rhi->isYUpInNDC() : false;
-            if (state.renderTarget.rt().mirrorVertically())
+            if (activeRenderTarget.mirrorVertically())
                 flipY = !flipY;
 
-            if (viewportRect.isValid()) {
-                QRect vr = viewportRect;
-                if (flipY)
-                    vr.moveTop(-vr.y() + state.pixelSize.height() - vr.height());
-                renderer->setViewportRect(vr);
-            } else {
-                renderer->setViewportRect(QRect(QPoint(0, 0), state.pixelSize));
-            }
-
-            QRectF rect = sourceRect;
-            if (!rect.isValid())
-                rect = QRectF(QPointF(0, 0), QSizeF(state.pixelSize) / devicePixelRatio);
+            renderer->setViewportRect(pixels.attachmentRect(viewportRect));
+            const QRectF rect = pixels.source;
 
             const float left = rect.x();
             const float right = rect.x() + rect.width();
@@ -608,22 +951,70 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
             renderer->setProjectionMatrix(projectionMatrix);
             renderer->setProjectionMatrixWithNativeNDC(projectionMatrixWithNativeNDC);
 
+            auto textureRT = static_cast<QRhiTextureRenderTarget*>(activeSgRenderTarget.rt);
+            if (!isVulkanRhi) {
+                if (preserveColorContents) {
+                    textureRT->setFlags(textureRT->flags() | QRhiTextureRenderTarget::PreserveColorContents);
+                } else {
+                    textureRT->setFlags(textureRT->flags() & ~QRhiTextureRenderTarget::PreserveColorContents);
+                }
+            }
         }
     }
 
-#ifdef ENABLE_VULKAN_RENDER
-    if (m_renderHelper)
-        m_renderHelper->prepareVulkanRenderTarget(state.sgRenderTarget.cb, state.renderTarget);
-#endif
-    state.context->renderNextFrame(renderer);
-#ifdef ENABLE_VULKAN_RENDER
-    if (m_renderHelper)
-        m_renderHelper->finishVulkanRenderTarget(state.sgRenderTarget.cb, state.renderTarget);
-#endif
+    QVector<wlr_texture *> preparedTextures;
+    WOutputRenderWindow *outputWindow = nullptr;
+    constexpr const char *samplingPurpose = "qt-render-pass-texture";
+    if (isVulkanRhi) {
+        outputWindow = renderWindow();
+        // Walk overlay sources after layer assignment and updateDirtyNodes().
+        // Reusing the previous proxy list could sample an image without
+        // recording its FOREIGN acquire barrier.
+        WActiveSourceItems overlay;
+        if (sourceIndex) {
+            WVulkanTrace::ScopedWork walkWork(outputWindow,
+                                              WVulkanTrace::Work::SceneWalk);
+            collectActiveSourceItems(
+                isRootItem(source.source) ? wd->contentItem : source.source,
+                &overlay);
+        }
+        const auto &activeTextureProviders = sourceIndex
+            ? overlay.textureProviders : state.primarySource.textureProviders;
+        WVulkanTrace::beginPass(outputWindow, this, state.buffer.get(), samplingPurpose,
+                                sourceIndex, activeTextureProviders.size());
+        bool prepareOk = true;
+        if (outputWindow) {
+            WVulkanTrace::ScopedWork texPrepWork(outputWindow,
+                                                 WVulkanTrace::Work::TexPrep);
+            prepareOk = outputWindow->prepareTextureSamplingForRenderPass(
+                state.buffer.get(),
+                activeTextureProviders,
+                samplingPurpose,
+                sourceIndex,
+                &preparedTextures);
+        }
+        if (!prepareOk) {
+            qCWarning(lcWlBufferRenderer)
+                << "Skipping render pass because Vulkan texture sampling prepare failed"
+                << "renderer" << this
+                << "sourceIndex" << sourceIndex
+                << "currentBuffer" << state.buffer.get()
+                << "wlrBuffer" << state.buffer.get();
+            WVulkanTrace::endPass(outputWindow, false);
+            return false;
+        }
+    }
+
+    {
+        WVulkanTrace::ScopedWork qtDrawWork(isVulkanRhi && WVulkanTrace::enabled()
+                                                ? renderWindow()
+                                                : nullptr,
+                                            WVulkanTrace::Work::QtDraw);
+        state.context->renderNextFrame(renderer);
+    }
 
     { // after render
         if (!softwareRenderer) {
-            // TODO: get damage area from QRhi renderer
             wlr_damage_ring_add_whole(m_damageRing.get());
             // ###: maybe Qt bug? Before executing QRhi::endOffscreenFrame, we may
             // use the same QSGRenderer for multiple drawings. This can lead to
@@ -633,8 +1024,8 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
             // sourceIndex, we should let the RHI (Rendering Hardware Interface)
             // complete the results of this drawing here to ensure the current
             // drawing result is available for use.
-            if (!isVulkanRhi)
-                wd->rhi->finish();
+            if (!isVulkanRhi && wd->rhi->finish() != QRhi::FrameOpSuccess)
+                return false;
         } else {
             state.dirty = softwareRenderer->flushRegion();
 
@@ -648,7 +1039,7 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
             Q_ASSERT(ok);
 
             {
-                if (viewportRect.isValid()) {
+                if (targetRect.isValid()) {
                     QRect imageRect = (currentImage->operator const QImage &()).rect();
                     QRegion invalidRegion(imageRect);
                     invalidRegion -= viewportRect;
@@ -674,25 +1065,112 @@ void WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
         dr->currentFrameCommandBuffer()->resourceUpdate(resourceUpdates);
     }
 
-    if (shouldCacheBuffer())
+    bool finishOk = true;
+    if (isVulkanRhi && outputWindow) {
+        WVulkanTrace::ScopedWork texPrepWork(outputWindow,
+                                             WVulkanTrace::Work::TexPrep);
+        finishOk = outputWindow->finishTextureSamplingForRenderPass(preparedTextures,
+                                                                    samplingPurpose,
+                                                                    sourceIndex);
+    }
+    if (!finishOk) {
+        qCWarning(lcWlBufferRenderer) << "Skipping render pass because Vulkan texture sampling finish failed"
+                                      << "renderer" << this
+                                      << "sourceIndex" << sourceIndex
+                                      << "currentBuffer" << state.buffer.get()
+                                      << "wlrBuffer" << state.buffer.get()
+                                      << "preparedTextureCount" << preparedTextures.size();
+        WVulkanTrace::endPass(outputWindow, false);
+        return false;
+    }
+
+    if (isVulkanRhi)
+        WVulkanTrace::endPass(outputWindow, true);
+
+    if (state.batchRenderer && !state.batchRenderer->passStatus().valid)
+        return false;
+
+    // Output images are published once after plane assignment. Only an
+    // actual shadow pass needs to import the uncomposited base separately.
+    if (!isVulkanRhi && shouldCacheBuffer() && !isOutputRenderer())
         wTextureProvider()->setBuffer(state.buffer.get());
+
+    return true;
 }
 
-void WBufferRenderer::endRender()
+void WBufferRenderer::publishOutput(WBufferRenderer *final)
+{
+    // Called once, after the last software layer and before recording a
+    // dependent output.
+    if (!final->currentBuffer())
+        return;
+    if (isPrimaryOutputRendererForVulkan()) {
+        if (!m_mirrorSource)
+            return;
+        Q_ASSERT(final == this);
+        if (!m_mirrorProvider)
+            m_mirrorProvider = std::make_unique<VulkanMirrorProvider>();
+        if (!m_mirrorProvider->publish(state.activeSgRenderTarget.cb, currentRenderTarget())) {
+            m_mirrorProvider->reset();
+            qCWarning(lcWlBufferRenderer) << "Unable to snapshot Vulkan mirror source" << m_output;
+        }
+        return;
+    }
+    m_outputShadow = final == this ? nullptr : final;
+    if (!m_mirrorSource && !shouldCacheBuffer())
+        return;
+    if (auto *provider = ensureProvider(m_outputProvider)) {
+        provider->setBuffer(final->currentBuffer());
+    }
+}
+
+bool WBufferRenderer::releaseCaptureBuffer()
+{
+    auto *wd = QQuickWindowPrivate::get(window());
+    if (!wd->rhi || wd->rhi->backend() != QRhi::Vulkan)
+        return true;
+    renderWindow()->requireCaptureCompletion();
+    return m_renderHelper->releaseRenderBuffer(wd->renderControl, currentBuffer(),
+                                                currentRenderTarget(), "capture-buffer");
+}
+
+void WBufferRenderer::endRender(bool completed)
 {
     Q_ASSERT(state.buffer.get());
-    m_sceneDirty = false;
+    if (!completed) {
+        // A partially recorded or unsubmitted image is not a new source for
+        // mirrors or a valid predecessor for the next verification snapshot.
+        invalidateOutput();
+    }
+    m_sceneDirty = !completed;
+    [[maybe_unused]] auto wd = QQuickWindowPrivate::get(window());
     {
         WBufferUnlockPtr buffer;
         buffer.swap(state.buffer);
         state.renderer = nullptr;
         state.batchRenderer = nullptr;
+        state.activeSgRenderTarget = {};
+        if (completed)
+            m_lastBuffer = buffer.get();
+        state.preserveRenderTarget = {};
+        state.preserveSgRenderTarget = {};
+        state.vulkanBackdropResumeRenderTarget = {};
+        state.vulkanBackdropResumeSgRenderTarget = {};
+        state.vulkanBackdropActive = false;
 
-        m_lastBuffer = buffer.get();
+        if (wd->rhi && wd->rhi->backend() == QRhi::Vulkan && shouldCacheBuffer()) {
+            if (isPrimaryOutputRendererForVulkan()) {
+                if (m_textureProvider)
+                    m_textureProvider->setBuffer(nullptr);
+            } else if (completed && state.renderBufferReleasedForCache) {
+                if (auto provider = wTextureProvider())
+                    provider->setBuffer(buffer.get());
+            }
+        }
+        state.renderBufferReleasedForCache = false;
     }
 
 #ifndef QT_NO_OPENGL
-    auto wd = QQuickWindowPrivate::get(window());
     if (state.flags.testFlag(RedirectOpenGLContextDefaultFrameBufferObject)
         && wd->rhi && wd->rhi->backend() == QRhi::OpenGLES2) {
         auto glContext = QOpenGLContext::currentContext();
@@ -711,8 +1189,19 @@ void WBufferRenderer::componentComplete()
 
 void WBufferRenderer::updateTextureProvider()
 {
+    if (m_outputProvider && !m_mirrorSource) {
+        if (!shouldCacheBuffer())
+            m_outputProvider->setBuffer(nullptr);
+        else if (!m_outputProvider->wlrBuffer())
+            m_outputProvider->setBuffer(lastBuffer());
+    }
     if (!m_textureProvider)
         return;
+
+    if (isOutputRenderer() && m_cacheBufferLocker.isEmpty()) {
+        m_textureProvider->setBuffer(nullptr);
+        return;
+    }
 
     if (shouldCacheBuffer()) {
         const bool hasCachedBuffer = m_textureProvider->wlrBuffer();
@@ -727,12 +1216,19 @@ void WBufferRenderer::updateTextureProvider()
 
 QSGNode *WBufferRenderer::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 {
+    auto texture = m_textureProvider ? m_textureProvider->texture() : nullptr;
+    if (!texture) {
+        delete oldNode;
+        return nullptr;
+    }
+
     auto node = static_cast<QSGImageNode*>(oldNode);
     if (Q_UNLIKELY(!node)) {
         node = window()->createImageNode();
         node->setOwnsTexture(false);
-        node->setTexture(m_textureProvider->texture());
+        node->setTexture(texture);
     } else {
+        node->setTexture(texture);
         node->markDirty(QSGNode::DirtyMaterial);
     }
 
@@ -748,20 +1244,32 @@ QSGNode *WBufferRenderer::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData 
 
 void WBufferRenderer::invalidateSceneGraph()
 {
+    m_mirrorProvider.reset();
+    // A detached cursor renderer may still be waiting for deleteLater().
+    // Retire its active attachments while the QRhi and slot queue are live,
+    // before the unordered QRhi teardown callbacks run the safety sweep.
+    if (m_renderHelper && window() && window()->rhi() && window()->rhi()->backend() == QRhi::Vulkan)
+        m_renderHelper->invalidateRenderBuffers();
     if (m_textureProvider)
         m_textureProvider.reset();
+    m_outputProvider.reset();
+    cleanupRetiredResources(true);
     resetSources();
 }
 
 void WBufferRenderer::releaseResources()
 {
     cleanTextureProvider();
+    cleanupRetiredResources(true);
     resetSources();
 }
 
 void WBufferRenderer::cleanTextureProvider()
 {
-    if (m_textureProvider) {
+    m_mirrorProvider.reset();
+    for (auto *provider : {&m_textureProvider, &m_outputProvider}) {
+        if (!*provider)
+            continue;
         class TextureProviderCleanupJob : public QRunnable
         {
         public:
@@ -772,15 +1280,15 @@ void WBufferRenderer::cleanTextureProvider()
             QObject *m_object;
         };
 
-        m_textureProvider->invalidate();
+        (*provider)->invalidate();
         // Delay clean the textures on the next render after.
         // Only schedule render job if window is still valid
         if (window()) {
-            window()->scheduleRenderJob(new TextureProviderCleanupJob(m_textureProvider.release()),
+            window()->scheduleRenderJob(new TextureProviderCleanupJob(provider->release()),
                                         QQuickWindow::AfterRenderingStage);
         } else {
             // Window is being destroyed, clean up immediately
-            m_textureProvider.reset();
+            provider->reset();
         }
     }
 }
@@ -799,10 +1307,19 @@ void WBufferRenderer::destroySource(int index)
     if (isRootItem(s.source))
         return;
 
-    // Renderer of source is delay initialized in ensureRenderer. It might be null here.
-    if (s.renderer) {
-        delete s.renderer;
-        s.renderer = nullptr;
+    if (auto *renderer = std::exchange(s.renderer, nullptr)) {
+        auto *w = window();
+        if (w && w->rhi() && w->rhi()->isRecordingFrame()) {
+            // QRhi still needs the buffer wrappers to build pass barriers at
+            // endOffscreenFrame(). Detach the scene now; native resources
+            // then follow QRhi's normal frame-slot retirement.
+            renderer->disconnect(this);
+            renderer->setRootNode(nullptr);
+            connect(w, &QQuickWindow::afterFrameEnd, renderer,
+                    [renderer] { delete renderer; }, Qt::SingleShotConnection);
+        } else {
+            delete renderer;
+        }
     }
     s.source->disconnect(this);
 

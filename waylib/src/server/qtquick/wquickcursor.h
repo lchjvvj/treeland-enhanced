@@ -45,6 +45,7 @@ class WAYLIB_SERVER_EXPORT WQuickCursor : public QQuickItem
     Q_PROPERTY(QString themeName READ themeName WRITE setThemeName NOTIFY themeNameChanged)
     Q_PROPERTY(QSize sourceSize READ sourceSize WRITE setSourceSize NOTIFY sourceSizeChanged)
     Q_PROPERTY(QPointF hotSpot READ hotSpot NOTIFY hotSpotChanged FINAL)
+    Q_PROPERTY(bool directLayerRendering READ directLayerRendering CONSTANT FINAL)
     QML_NAMED_ELEMENT(Cursor)
     QML_ATTACHED(WQuickCursorAttached)
 
@@ -70,6 +71,7 @@ public:
     void setSourceSize(const QSize &size);
 
     QPointF hotSpot() const;
+    bool directLayerRendering() const;
 
     WOutput *output() const;
     void setOutput(WOutput *newOutput);

@@ -25,6 +25,7 @@ typedef QVarLengthArray<wlr_output_layer_state> wlr_output_layer_state_array;
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WOutputHelperPrivate;
+class WOutputViewport;
 class WAYLIB_SERVER_EXPORT WOutputHelper : public QObject, public WObject
 {
     Q_OBJECT
@@ -45,13 +46,25 @@ public:
     void setBuffer(wlr_buffer *buffer);
     wlr_buffer *buffer() const;
 
+    // Resolution the next frame must be rendered at. It follows a mode that
+    // is staged but not committed yet, so a mode change and its matching
+    // buffer can be submitted in the same commit.
+    QSize pendingSize() const;
 
     void setDamage(const pixman_region32 *damage);
     const pixman_region32 *damage() const;
     void setLayers(const wlr_output_layer_state_array &layers);
+    bool hasHardwareLayers() const;
+    bool hasExtraState() const;
+    // Fence the next committed primary/cursor planes against the compositor
+    // frame. Only valid when this commit also attaches a primary buffer.
+    void setWaitTimeline(wlr_drm_syncobj_timeline *timeline, quint64 point);
+    void clearWaitTimeline();
     bool commit();
     bool testCommit();
-    bool testCommit(wlr_buffer *buffer, const wlr_output_layer_state_array &layers);
+    bool testCommit(wlr_buffer *buffer, wlr_output_layer_state_array &layers,
+                    wlr_drm_syncobj_timeline *probeTimeline = nullptr,
+                    quint64 probePoint = 0);
 
     enum CommitStage {
         BeforeCommitStage,
@@ -80,6 +93,7 @@ public:
 
     using CommitJobWithState = std::function<void(bool success, ExtraState committedState)>;
     void scheduleCommitJob(CommitJobWithState job, CommitStage stage);
+    void rejectPendingCommit();
     bool setExtraState(ExtraState state);
     ExtraState extraState() const;
 
@@ -94,6 +108,10 @@ public:
     void scheduleFrame();
 
 protected:
+    bool retryingLayersInSoftware() const;
+    void snapshotFrameConfig(WOutputViewport *viewport);
+    bool prepareCommit();
+    bool commitPrepared(wlr_buffer *expected, bool *accepted);
     WOutputHelper(WOutput *output, bool contentIsDirty, QObject *parent = nullptr);
 
 Q_SIGNALS:

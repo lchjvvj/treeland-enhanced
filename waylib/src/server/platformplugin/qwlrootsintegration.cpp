@@ -24,7 +24,7 @@
 
 #include <private/qgenericunixeventdispatcher_p.h>
 #include <private/qhighdpiscaling_p.h>
-#if QT_CONFIG(vulkan)
+#ifdef ENABLE_VULKAN_RENDER
 #include <private/qvulkaninstance_p.h>
 #include <private/qbasicvulkanplatforminstance_p.h>
 #include <private/qguiapplication_p.h>
@@ -503,7 +503,7 @@ void *QWlrootsIntegration::nativeResourceForScreen(const QByteArray &resource, Q
     return QPlatformNativeInterface::nativeResourceForScreen(resource, screen);
 }
 
-#if QT_CONFIG(vulkan)
+#ifdef ENABLE_VULKAN_RENDER
 class Q_DECL_HIDDEN VulkanInstance : public QBasicPlatformVulkanInstance
 {
 public:

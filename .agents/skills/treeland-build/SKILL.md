@@ -13,6 +13,7 @@ description: "配置、编译与安装 treeland：CMake preset 与构建选项�
 - Ninja（`CMakePresets.json` 里的 preset 都用它）
 - pkg-config
 - Qt ≥ 6.8（Core/Gui/Qml/Quick/QuickControls2/RemoteObjects/Network/DBus/Test…）、Dtk6、`dde-wlroots-dev`（静态 wlroots 0.20）、外部 CMake 包 `TreelandProtocols`
+- 仓内 Waylib 从 `dde-wlroots` 的 `wlroots_features` 读取 `VULKAN_RENDERER`。启用该特性时还要求 Qt ≥ 6.11 及 Vulkan 开发文件；可用 `pkg-config --variable=wlroots_features dde-wlroots` 核对已安装库的特性。`WLR_RENDERER` 仅影响运行时选择。
 - DDM ≥ 0.5.0（`find_package(DDM 0.5.0 REQUIRED COMPONENTS Common)`，在 `src/CMakeLists.txt`）；`DISABLE_DDM=ON` 时不要求。系统里残留低版本 DDM 会直接在 configure 阶段报版本不兼容
 - 完整清单以 `debian/control` 为准；`apt build-dep .` 一次装齐
 

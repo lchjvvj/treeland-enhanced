@@ -5,6 +5,7 @@
 #include "wbufferrenderer_p.h"
 #include "woutputrenderwindow.h"
 #include "woutput.h"
+#include "wrenderhelper.h"
 #include "wqmlhelper_p.h"
 #include "wtools.h"
 #include "wayliblogging.h"
@@ -264,10 +265,7 @@ bool WExtImageCaptureSourceV1Impl::configureFormats()
         return true;
     }
 
-    if (!renderer->impl->get_render_formats)
-        return false;
-
-    const auto *formats = renderer->impl->get_render_formats(renderer);
+    const auto *formats = WRenderHelper::renderFormats(renderer);
     if (!formats)
         return false;
 
@@ -313,6 +311,9 @@ void WExtImageCaptureSourceV1Impl::renderFrame()
         updateConstraints(pixelSize);
 
     WPixmanRegion damage;
+    // A client buffer is not an owned swapchain image. Each session can
+    // supply a different (and previously undefined) buffer_damage. Rebuild
+    // the entire destination; publish once before any session preprocesses.
     if (sizeChanged || m_renderer->isSceneDirty()
         || devicePixelRatio != m_renderer->currentDevicePixelRatio()) {
         pixman_region32_union_rect(damage, damage, 0, 0, pixelSize.width(), pixelSize.height());
@@ -332,12 +333,16 @@ void WExtImageCaptureSourceV1Impl::handleRenderEnd()
     clock_gettime(CLOCK_MONOTONIC, &now);
     std::list<PendingFrame> frames;
     frames.swap(m_pendingFrames);
+    const bool failed = !m_renderWindow || m_renderWindow->frameRenderingFailed();
     for (auto &pending : frames) {
         if (!pending.frame)
             continue;
 
         pending.destroyListener.disconnect();
-        wlr_ext_image_copy_capture_frame_v1_ready(pending.frame, WL_OUTPUT_TRANSFORM_NORMAL, &now);
+        if (failed || !pending.recorded)
+            wlr_ext_image_copy_capture_frame_v1_fail(pending.frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+        else
+            wlr_ext_image_copy_capture_frame_v1_ready(pending.frame, WL_OUTPUT_TRANSFORM_NORMAL, &now);
     }
 }
 
@@ -449,8 +454,10 @@ void WExtImageCaptureSourceV1Impl::finishRender(wlr_ext_image_copy_capture_frame
     pending.buffer.reset(wlr_buffer_lock(buffer));
     pending.destroyListener.init(&dst_frame->events.destroy, &pending, &PendingFrame::invalidate);
 
-    m_renderer->render(0, {});
-    m_renderer->endRender();
+    const bool drawn = m_renderer->render(0, {});
+    const bool released = m_renderer->releaseCaptureBuffer();
+    pending.recorded = drawn && released;
+    m_renderer->endRender(pending.recorded);
 }
 
 wlr_ext_image_capture_source_v1_cursor *WExtImageCaptureSourceV1Impl::get_pointer_cursor(

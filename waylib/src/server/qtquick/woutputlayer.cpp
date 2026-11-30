@@ -10,6 +10,8 @@
 #include <QQuickItem>
 #include <private/qquickitem_p.h>
 
+#include <algorithm>
+
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class Q_DECL_HIDDEN WOutputLayerPrivate : public QObjectPrivate
@@ -65,6 +67,7 @@ void WOutputLayerPrivate::doEnable(bool enable)
 {
     W_Q(WOutputLayer);
 
+    enable = enable && !outputs.isEmpty();
     if (actualEnabled == enable)
         return;
     actualEnabled = enable;
@@ -127,6 +130,13 @@ WOutputLayer::WOutputLayer(QQuickItem *parent)
         d_func()->updateWindow();
     });
     d_func()->updateWindow();
+}
+
+WOutputLayer::~WOutputLayer()
+{
+    // A layer can be deleted while its item remains in the scene. In that
+    // case windowChanged never ran to detach its planes and effect reference.
+    d_func()->doEnable(false);
 }
 
 WOutputLayer *WOutputLayer::qmlAttachedProperties(QObject *target)
@@ -206,6 +216,10 @@ void WOutputLayer::setOutputs(const QList<WOutputViewport*> &newOutputList)
 
     WOutput *output = nullptr;
     for (auto viewport : std::as_const(newOutputList)) {
+        if (!viewport || newOutputList.count(viewport) != 1) {
+            qmlWarning(this) << "OutputLayer requires distinct, non-null viewports.";
+            return;
+        }
         if (d->window && viewport->window() != d->window) {
             qmlWarning(this) << "OutputViewport and OutputLayer's target item "
                                 "must both be children of the same window.";
@@ -224,11 +238,33 @@ void WOutputLayer::setOutputs(const QList<WOutputViewport*> &newOutputList)
     if (d->enabled && d->window)
         d->doEnable(false);
 
+    for (auto *viewport : std::as_const(d->outputs))
+        disconnect(viewport, &QObject::destroyed, this, &WOutputLayer::viewportDestroyed);
     d->outputs = newOutputList;
+    for (auto *viewport : std::as_const(d->outputs))
+        connect(viewport, &QObject::destroyed, this, &WOutputLayer::viewportDestroyed);
 
     if (d->enabled && d->window)
         d->doEnable(true);
 
+    Q_EMIT outputsChanged();
+}
+
+void WOutputLayer::viewportDestroyed(QObject *object)
+{
+    W_D(WOutputLayer);
+    // The viewport has already detached its OutputHelper, or it never had
+    // one. Remove the registration by identity without touching the object.
+    const auto index = std::find(d->outputs.cbegin(), d->outputs.cend(), object) - d->outputs.cbegin();
+    if (index == d->outputs.size())
+        return;
+    auto *viewport = d->outputs.takeAt(index);
+    if (d->actualEnabled)
+        d->window->detach(this, viewport);
+    if (d->outputs.isEmpty())
+        d->doEnable(false);
+    else
+        d->setInHardware(viewport, false);
     Q_EMIT outputsChanged();
 }
 

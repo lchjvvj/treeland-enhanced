@@ -21,6 +21,7 @@ class WAYLIB_SERVER_EXPORT WOutputCursor : public QObject
 
 public:
     explicit WOutputCursor(WOutputItem *parent);
+    ~WOutputCursor() override;
 
     inline WOutputItem *output() const {
         return m_output;
@@ -34,6 +35,10 @@ public:
     WCursor *cursor() const;
     bool visible() const;
 
+    // The QML cursor delegate item (a WQuickCursor). Used to drive the DRM
+    // hardware cursor directly on pointer movement without a full frame.
+    QQuickItem *cursorItem() const { return item; }
+
 Q_SIGNALS:
     void visibleChanged();
 
@@ -42,7 +47,7 @@ private:
 
     QPointer<WCursor> m_cursor;
     QPointer<WOutputItem> m_output;
-    QQuickItem *item = nullptr;
+    QPointer<QQuickItem> item;
     bool m_visible = true;
 };
 

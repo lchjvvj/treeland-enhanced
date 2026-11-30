@@ -7,7 +7,9 @@
 
 #include <QPointer>
 #include <qpa/qplatformintegration.h>
+#ifdef ENABLE_VULKAN_RENDER
 #include <qpa/qplatformvulkaninstance.h>
+#endif
 #include <qpa/qplatformnativeinterface.h>
 
 QT_BEGIN_NAMESPACE
@@ -94,7 +96,7 @@ public:
     void beep() const override;
     void quit() const override;
 
-#if QT_CONFIG(vulkan)
+#ifdef ENABLE_VULKAN_RENDER
     QPlatformVulkanInstance *createPlatformVulkanInstance(QVulkanInstance *instance) const override;
 #endif
 

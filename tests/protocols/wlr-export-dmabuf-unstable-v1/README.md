@@ -35,6 +35,8 @@ cmake --build --preset ci --target test_wlr_export_dmabuf_unstable_v1_gpu
 ctest --test-dir build -R '^test_wlr_export_dmabuf_unstable_v1_gpu$' --output-on-failure
 ```
 
+GPU 用例以真实 `wl_surface.frame` 同步，确认窗口已可见且开窗动画结束后再请求捕获，
+避免把淡入过程中的半透明红色与最终颜色比较。
 GPU target 使用 `WLR_RENDERER=gles2`；只有 runner 的 EGL/driver 与 headless output 真正
 产出 DMA-BUF 时才要求 `ready` 与 EGL import/readback。任一能力不可用时返回 77。
 

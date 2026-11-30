@@ -28,7 +28,7 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
 | [用户 socket 生命周期](session-isolation/README.md#用户-socket-生命周期) | E（新增，待执行） | 真实 D-Bus 注册、重复注册保留连接、原 owner 注销保留替换连接、当前 owner 注销释放监听器、用户 socket 启停跟随 Session 且不受当前显示用户影响、Session 注销断开该会话的用户 socket 和后代 socket 连接 |
 | [测试框架架构](framework/README.md) | 基础设施 | runner、fixture、C client、生产状态桥接与 E/V 断言边界 |
 | [app-id-resolver-v2](treeland-app-id-resolver-v2/README.md) | I / E | resolver pidfd 应答；返回 app-id 转换真实 splash wrapper 为 xdg window |
-| [capture-unstable-v1](treeland-capture-unstable-v1/README.md) | E / V / P | 真实窗口选择、frame copy 与目标 buffer 像素；无 source 错误 |
+| [capture-unstable-v1](treeland-capture-unstable-v1/README.md) | E / V / P | 真实窗口选择、frame copy 与目标 buffer 像素；宽度不足时仅一次失败且不写目标；两条路径均收到一次 release；无 source 错误 |
 | [compositor-action-v1](treeland-compositor-action-v1/README.md) | E / P | trigger 路由到真实 Workspace 切换与 show-desktop 状态；zoom/未知动作被忽略不断连 |
 | [active-notify-unstable-v1](treeland-active-notify-unstable-v1/README.md) | P | notifier 创建/重建与无输入不发事件边界 |
 | [activation-token-unstable-v1](treeland-activation-token-unstable-v1/README.md) | E / P | 两次 `request_token` 各铸一个非空且互不相同的 token，第一个 token 经 `xdg_activation_v1.activate()` 处置为 `Active`；跨 Session：两 Session 各自 bind 各自的 manager、A 铸的 token 在 B 处置为 `Invalid` |
@@ -60,7 +60,7 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
 | [input-method-unstable-v2](input-method-unstable-v2/README.md) | P / E | focused text-input 与 input method 的生产状态和编辑回传；输入法重启后只激活一次；同一 surface 上两个 text input 各激活一次 |
 | [virtual-keyboard-unstable-v1](virtual-keyboard-unstable-v1/README.md) | P / E | 有效 keymap 的真实 seat 与 shortcut 链路 |
 | [wlr-data-control-unstable-v1](wlr-data-control-unstable-v1/README.md) | P / E | 两个真实 client 间的 seat selection、offer 与 pipe 传输 |
-| [wlr-export-dmabuf-unstable-v1](wlr-export-dmabuf-unstable-v1/README.md) | P / V（GPU 条件） | pixman temporary-cancel；GPU DMA-BUF export/readback |
+| [wlr-export-dmabuf-unstable-v1](wlr-export-dmabuf-unstable-v1/README.md) | P / V（GPU 条件） | pixman temporary-cancel；开窗动画结束后的 GPU DMA-BUF export/readback |
 | [wlr-foreign-toplevel-management-unstable-v1](wlr-foreign-toplevel-management-unstable-v1/README.md) | P / E | 标准 foreign manager 的 toplevel 枚举、状态与焦点 |
 | [wlr-gamma-control-unstable-v1](wlr-gamma-control-unstable-v1/README.md) | P / I（DRM 条件） | headless failed 边界及可选 hardware LUT 路径 |
 | [wlr-layer-shell-unstable-v1](wlr-layer-shell-unstable-v1/README.md) | P / E | layer surface 的状态、container、焦点、独占区扩大对拖拽窗口及 v5 `exclusive_edge` 的影响；`get_popup` 嵌套子菜单的 `xdg_positioner` 约束翻转与 `reposition`；output 移除时的迁移/closed、主屏清空、所有权清理与重新接入 |
@@ -74,7 +74,7 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
 真实 selection pipe 传输、同客户端焦点切换期间的 offer 有效性、跨客户端切换及
 source 替换/销毁后的旧 offer 失效，以及 grabbed `xdg_popup` 内拖放释放后的焦点保持、指针重入与 popup grab 恢复（E）。
 
-以下 25 个测试覆盖 Treeland 在运行时通过 wlroots 实际提供的标准 wayland-protocols（wayland-protocols 1.49.0-1）。
+以下 26 个测试覆盖 Treeland 在运行时通过 wlroots 实际提供的标准 wayland-protocols（wayland-protocols 1.49.0-1）。
 xdg-shell 由共享 xdg-toplevel 夹具覆盖（多个 toplevel 测试复用）。input-method-v2 不在 wayland-protocols 包内，故排除。
 
 | 协议 | 覆盖等级 | 主要生产结果 |
@@ -85,7 +85,7 @@ xdg-shell 由共享 xdg-toplevel 夹具覆盖（多个 toplevel 测试复用）�
 | [wayland-ext-data-control-v1](wayland-ext-data-control-v1/README.md) | E | 创建 offer 并 `set_selection` 后回读真实 `wlr_seat::selection_source` 非空 |
 | [wayland-ext-foreign-toplevel-list-v1](wayland-ext-foreign-toplevel-list-v1/README.md) | E | 映射 toplevel 后回读真实 `wlr_ext_foreign_toplevel_list_v1::toplevels` 列表非空 |
 | [wayland-ext-idle-notify-v1](wayland-ext-idle-notify-v1/README.md) | E | 跨协议验证：创建 idle inhibitor 后 `idled` 不触发，销毁 inhibitor 后 `idled` 触发，证明生产 `wlr_idle_notifier_v1` inhibited 状态被修改 |
-| [wayland-ext-image-copy-capture-v1](wayland-ext-image-copy-capture-v1/README.md) | P | 绑定两个 manager，并从真实 headless `wl_output` 创建、销毁非空 capture source |
+| [wayland-ext-image-copy-capture-v1](wayland-ext-image-copy-capture-v1/README.md) | P / V | 真实输出源创建与销毁；窗口双会话、提前销毁源、SHM 像素、错误尺寸拒绝与重试、暂停哨兵和恢复全量 damage |
 | [wayland-ext-session-lock-v1](wayland-ext-session-lock-v1/README.md) | E | `lock`→`locked` 后回读真实 `WSessionLock::isLocked()` 为 true；提交 lock surface buffer 后回读生产 wrapper，断言其尺寸 == `Output::geometry()`（全屏，而非去掉 exclusive zone 的工作区）、位置 == 输出原点 |
 | [wayland-fractional-scale-v1](wayland-fractional-scale-v1/README.md) | E | 回读真实 `WOutput::scale()`，断言 `preferred_scale` == round(scale×120) |
 | [wayland-idle-inhibit-unstable-v1](wayland-idle-inhibit-unstable-v1/README.md) | E | 回读真实 `wlr_idle_inhibitor_v1` 已关联 mapped `WSurface`，销毁后确认 resource 已移除 |
@@ -164,12 +164,11 @@ request stub 算作 request 覆盖；生成的 client-protocol 文件本身不�
 
 ### 标准 wayland-protocols 覆盖
 
-以下 25 个标准 wayland-protocols（wayland-protocols 1.49.0-1）测试中，23 个已升至 **E 级**，
-1 个为 **I / P 级**，仅 1 个仍为 **P 级**：keyboard-shortcuts-inhibit 验证生产 seat
-focus 到 `active` event 的链路；`ext-image-copy-capture-v1` 已验证 output-to-source，
-但 headless 下创建捕获会话可能死锁（issue #1407）。
+以下 26 个标准 wayland-protocols（wayland-protocols 1.49.0-1）测试中，按最高证据层级统计，
+24 个为 **E 级**，1 个为 **V 级**，1 个为 **I / P 级**（keyboard-shortcuts-inhibit
+验证生产 seat focus 到 `active` event 的链路）。
 
-**E 级测试（23 个）**——验证真实生产对象状态：
+**E 级测试（24 个）**——验证真实生产对象状态：
 
 | 协议 | E 级回读的生产对象 |
 | --- | --- |
@@ -198,8 +197,9 @@ focus 到 `active` event 的链路；`ext-image-copy-capture-v1` 已验证 outpu
 | `xdg-output-unstable-v1` | `WOutput::position()`/`effectiveSize()` 与客户端事件一致 |
 | `xdg-toplevel-tag-v1` | `WXdgToplevelSurface::tag()` 等于客户端设置值 |
 
-**P 级测试（1 个）**——验证全局存在、资源创建与事件/错误：
-`ext-image-copy-capture-v1`。
+**V 级测试（1 个）**：
+
+- `ext-image-copy-capture-v1`：双会话 SHM 像素及暂停恢复。
 
 `cursor-shape`/`relative-pointer`/`pointer-constraints` 三个 E 级测试需要 seat 指针能力，
 在 setup 中通过创建真实 `WInputDevice::Type::Pointer` 设备注入。

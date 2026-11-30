@@ -145,18 +145,24 @@ QSGTextureProvider *WOutputViewport::textureProvider() const
     if (auto tp = QQuickItem::textureProvider())
         return tp;
 
-    return d->bufferRenderer->textureProvider();
+    return d->bufferRenderer->outputTextureProvider();
 }
 
 WSGTextureProvider *WOutputViewport::wTextureProvider() const
 {
     W_DC(WOutputViewport);
-    return qobject_cast<WSGTextureProvider*>(d->bufferRenderer->textureProvider());
+    return qobject_cast<WSGTextureProvider*>(d->bufferRenderer->outputTextureProvider());
 }
 
 WOutputRenderWindow *WOutputViewport::outputRenderWindow() const
 {
     return qobject_cast<WOutputRenderWindow*>(window());
+}
+
+wlr_buffer *WOutputViewport::lastBuffer() const
+{
+    W_DC(WOutputViewport);
+    return d->bufferRenderer->lastBuffer();
 }
 
 QQuickItem *WOutputViewport::input() const
@@ -171,10 +177,17 @@ void WOutputViewport::setInput(QQuickItem *item)
     if (d->input == item)
         return;
 
+    // Reset both the projection and the renderer's source list before the
+    // next commit can revalidate a frame recorded from the disappearing item.
+    if (d->input)
+        disconnect(d->input, &QObject::destroyed, this, &WOutputViewport::resetInput);
     d->input = item;
+    if (item && item != this)
+        connect(item, &QObject::destroyed, this, &WOutputViewport::resetInput);
 
     if (d->output) {
         d->updateRenderBufferSource();
+        d->update();
     }
 
     Q_EMIT inputChanged();
@@ -195,6 +208,13 @@ void WOutputViewport::setOutput(WOutput *newOutput)
 {
     W_D(WOutputViewport);
 
+    if (d->output == newOutput)
+        return;
+    if (!newOutput) {
+        invalidate();
+        Q_EMIT outputChanged();
+        return;
+    }
     Q_ASSERT(!d->output || !newOutput);
 
     if (d->output && newOutput) {
@@ -204,10 +224,8 @@ void WOutputViewport::setOutput(WOutput *newOutput)
 
     d->output = newOutput;
 
-    if (d->componentComplete) {
-        if (newOutput)
-            d->initForOutput();
-    }
+    if (d->componentComplete)
+        d->initForOutput();
     Q_EMIT outputChanged();
 }
 
@@ -392,9 +410,16 @@ void WOutputViewport::resetTargetRect()
 
 QTransform WOutputViewport::sourceRectToTargetRectTransfrom() const
 {
+    QSize pixelSize = output()->size();
+    // While an external commit is staging a new mode, map to the pending
+    // resolution so the frame rendered for that commit uses the new size.
+    if (auto *renderWindow = outputRenderWindow()) {
+        if (auto *helper = renderWindow->getOutputHelper(const_cast<WOutputViewport *>(this)))
+            pixelSize = helper->pendingSize();
+    }
     return WBufferRenderer::inputMapToOutput(effectiveSourceRect(),
                                              targetRect(),
-                                             output()->size(),
+                                             pixelSize,
                                              devicePixelRatio());
 }
 
@@ -439,12 +464,12 @@ QMatrix4x4 WOutputViewport::mapToViewport(QQuickItem *item) const
 
 QRectF WOutputViewport::mapToOutput(QQuickItem *source, const QRectF &geometry) const
 {
-    return (mapToViewport(source) * sourceRectToTargetRectTransfrom()).mapRect(geometry);
+    return (sourceRectToTargetRectTransfrom() * mapToViewport(source)).mapRect(geometry);
 }
 
 QPointF WOutputViewport::mapToOutput(QQuickItem *source, const QPointF &position) const
 {
-    return (mapToViewport(source) * sourceRectToTargetRectTransfrom()).map(position);
+    return (sourceRectToTargetRectTransfrom() * mapToViewport(source)).map(position);
 }
 
 bool WOutputViewport::ignoreViewport() const
@@ -487,15 +512,17 @@ QList<WOutputLayer *> WOutputViewport::hardwareLayers() const
 QList<WOutputViewport *> WOutputViewport::depends() const
 {
     W_DC(WOutputViewport);
-    return d->depends;
+    // A destroyed producer remains an unsatisfied dependency until the
+    // consumer is reconfigured. Never match a new viewport at the same address.
+    return {d->depends.cbegin(), d->depends.cend()};
 }
 
 void WOutputViewport::setDepends(const QList<WOutputViewport *> &newDepends)
 {
     W_D(WOutputViewport);
-    if (d->depends == newDepends)
+    if (depends() == newDepends)
         return;
-    d->depends = newDepends;
+    d->depends = {newDepends.cbegin(), newDepends.cend()};
     Q_EMIT dependsChanged();
 }
 

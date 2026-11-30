@@ -10,12 +10,45 @@
 #include <unistd.h>
 
 #ifdef TREELAND_PROTOCOL_EXPECT_DMABUF_READY
+#include "server-bridge-api.h"
 #include <fcntl.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+
+extern void export_surface_visible(void *data);
+
+static void frame_done(void *data, struct wl_callback *callback, uint32_t time)
+{
+    (void)time;
+    wl_callback_destroy(callback);
+    *(int *)data = 1;
+}
+
+// A roundtrip after attach only ensures that the surface mapped. The first
+// compositor frame can still be part way through the window's fade-in.
+static int wait_for_visible_frame(struct wl_display *display, struct wl_surface *surface)
+{
+    static const struct wl_callback_listener listener = { .done = frame_done };
+    for (int i = 0; i < 120; ++i) {
+        int done = 0, visible = 0;
+        struct wl_callback *callback = wl_surface_frame(surface);
+        if (!callback || wl_callback_add_listener(callback, &listener, &done) < 0)
+            return 0;
+        wl_surface_commit(surface);
+        while (!done) {
+            if (wl_display_dispatch(display) < 0)
+                return 0;
+        }
+        if (!invoke_on_server_thread(export_surface_visible, &visible))
+            return 0;
+        if (visible)
+            return 1;
+    }
+    return 0;
+}
 #endif
 
 struct export_events {
@@ -297,6 +330,9 @@ static int readback_exported_red(const struct export_events *events)
     if (glGetError() != GL_NO_ERROR)
         goto cleanup;
     result = pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60 ? 1 : 0;
+    if (!result)
+        fprintf(stderr, "wlr-export-dmabuf: center RGBA = %u %u %u %u\n",
+                pixel[0], pixel[1], pixel[2], pixel[3]);
 
 cleanup:
     if (program)
@@ -415,9 +451,12 @@ int protocol_test_run(const char *socket_name)
     struct zwlr_export_dmabuf_manager_v1 *manager = client_bind(
         &connection, "zwlr_export_dmabuf_manager_v1", &zwlr_export_dmabuf_manager_v1_interface, 1);
     struct wl_output *output = bind_output(&connection);
-    const int mapped = manager && output
+    int mapped = manager && output
         && xdg_toplevel_client_create_with_solid_buffer(
             &connection, &toplevel, 1920, 1080, 0xffff0000u);
+#ifdef TREELAND_PROTOCOL_EXPECT_DMABUF_READY
+    mapped = mapped && wait_for_visible_frame(connection.display, toplevel.surface);
+#endif
     const int captured = mapped && capture_next_output(&connection, manager, output, &events);
 
     if (output)

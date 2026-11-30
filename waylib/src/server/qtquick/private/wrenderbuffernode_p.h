@@ -32,6 +32,7 @@ public:
 
     void resize(const QSizeF &size);
     void setContentItem(QQuickItem *item);
+    bool contentHasClip() const;
 
     typedef void(*TextureChangedNotifer)(WRenderBufferNode *node, void *data);
     void setTextureChangedCallback(TextureChangedNotifer callback, void *data);

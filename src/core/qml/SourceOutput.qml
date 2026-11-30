@@ -19,7 +19,12 @@ OutputItem {
         id: cursorItem
 
         required property QtObject outputCursor
-        readonly property point rawPosition: parent.mapFromGlobal(cursor.position.x, cursor.position.y)
+        // A directly rendered layer is positioned by OutputHelper::renderLayer.
+        // Pointer motion can then move the plane without dirtying the canvas.
+        readonly property bool detachedCursorLayer: OutputLayer.enabled && directLayerRendering
+        readonly property point rawPosition: detachedCursorLayer || !cursor || !parent
+                                             ? Qt.point(0, 0)
+                                             : parent.mapFromGlobal(cursor.position.x, cursor.position.y)
         readonly property real effectiveScale: rootOutputItem.devicePixelRatio || 1.0
 
         // Align cursor position to pixel grid to prevent blur on fractional DPR displays
@@ -32,12 +37,12 @@ OutputItem {
             alignToPixelGrid(rawPosition.y)
         )
 
-        cursor: outputCursor.cursor
-        output: outputCursor.output.output
-        x: position.x - hotSpot.x
-        y: position.y - hotSpot.y
-        visible: valid && outputCursor.visible
-        OutputLayer.enabled: !outputCursor.output.forceSoftwareCursor
+        cursor: outputCursor?.cursor ?? null
+        output: outputCursor?.output?.output ?? null
+        x: detachedCursorLayer ? 0 : position.x - hotSpot.x
+        y: detachedCursorLayer ? 0 : position.y - hotSpot.y
+        visible: valid && (outputCursor?.visible ?? false)
+        OutputLayer.enabled: !(outputCursor?.output?.forceSoftwareCursor ?? true)
         OutputLayer.keepLayer: true
         OutputLayer.outputs: [screenViewport]
         OutputLayer.flags: OutputLayer.Cursor

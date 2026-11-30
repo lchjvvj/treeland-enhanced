@@ -68,11 +68,11 @@ public:
     void setExtraRenderSource(QQuickItem *source);
 
     W_DECLARE_PUBLIC(WOutputViewport)
-    QList<WOutputViewport*> depends;
+    QList<QPointer<WOutputViewport>> depends;
 
     QQuickItem *input = nullptr;
     WOutput *output = nullptr;
-    QQuickTransform *viewportTransform = nullptr;
+    QPointer<QQuickTransform> viewportTransform;
 
     qreal devicePixelRatio = 1.0;
     WBufferRenderer *bufferRenderer = nullptr;

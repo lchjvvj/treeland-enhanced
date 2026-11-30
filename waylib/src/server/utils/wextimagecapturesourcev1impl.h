@@ -82,6 +82,7 @@ private:
         wlr_ext_image_copy_capture_frame_v1 *frame = nullptr;
         WBufferUnlockPtr buffer;
         WScopedListener destroyListener;
+        bool recorded = false;
     };
 
     wlr_ext_image_capture_source_v1 source;

@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "wsurfaceitem.h"
+#include "wtools.h"
 
 #include "wcursor.h"
 #include "woutput.h"
 #include "woutputrenderwindow.h"
 #include "woutputviewport.h"
+#include "wrenderhelper.h"
 #include "wseat.h"
 #include "wsgtextureprovider.h"
 #include "wsurface.h"
 #include "wsurfaceitem_p.h"
 #include "wayliblogging.h"
+#include "utils/private/wvulkantrace_p.h"
 
 #include <private/qquickitem_p.h>
 
@@ -24,8 +27,18 @@
 #include <QQuickWindow>
 #include <QSGImageNode>
 #include <QSGRenderNode>
+#include <rhi/qrhi.h>
+
+#include <utility>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
+
+static bool usesVulkanRhi(WOutputRenderWindow *window)
+{
+    if (window && window->rhi())
+        return window->rhi()->backend() == QRhi::Vulkan;
+    return QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan;
+}
 
 class Q_DECL_HIDDEN SubsurfaceContainer : public QQuickItem
 {
@@ -157,51 +170,40 @@ private:
     }
 };
 
-// Clean RAII wrapper for wlr_buffer that automatically manages lock and n_ignore_locks.
-struct Q_DECL_HIDDEN BufferRef
+// Only a live view may let wlroots upload new SHM pixels into the texture
+// it holds. A NonLive preview needs a real, non-ignored buffer lock.
+struct Q_DECL_HIDDEN SurfaceBufferRef
 {
-    BufferRef() = default;
-    ~BufferRef() { release(); }
+    SurfaceBufferRef() = default;
+    ~SurfaceBufferRef() { reset(); }
 
-    BufferRef(const BufferRef &) = delete;
-    BufferRef &operator=(const BufferRef &) = delete;
+    SurfaceBufferRef(const SurfaceBufferRef &) = delete;
+    SurfaceBufferRef &operator=(const SurfaceBufferRef &) = delete;
 
-    BufferRef(BufferRef &&other) noexcept {
-        std::swap(m_buffer, other.m_buffer);
-    }
-
-    BufferRef &operator=(BufferRef &&other) noexcept {
-        std::swap(m_buffer, other.m_buffer);
-        return *this;
-    }
-
-    // Reset to a new buffer (AddRef-before-Release to avoid transient 0 locks)
-    void reset(wlr_buffer *newBuf = nullptr) {
-        if (m_buffer == newBuf)
+    void reset(wlr_buffer *newBuf = nullptr, bool live = true) {
+        if (m_buffer == newBuf && m_live == live)
             return;
         if (newBuf) {
             wlr_buffer_lock(newBuf);
-            if (auto cb = wlr_client_buffer_get(newBuf))
+            if (auto cb = wlr_client_buffer_get(newBuf); cb && live)
                 cb->n_ignore_locks++;
         }
-        release();
+        if (m_buffer) {
+            if (auto cb = wlr_client_buffer_get(m_buffer); cb && m_live) {
+                Q_ASSERT(cb->n_ignore_locks > 0);
+                cb->n_ignore_locks--;
+            }
+            wlr_buffer_unlock(m_buffer);
+        }
         m_buffer = newBuf;
+        m_live = live;
     }
 
     wlr_buffer *get() const { return m_buffer; }
-    explicit operator bool() const { return m_buffer != nullptr; }
 
 private:
-    void release() {
-        if (m_buffer) {
-            if (auto cb = wlr_client_buffer_get(m_buffer))
-                cb->n_ignore_locks--;
-            wlr_buffer_unlock(m_buffer);
-            m_buffer = nullptr;
-        }
-    }
-
     wlr_buffer *m_buffer = nullptr;
+    bool m_live = true;
 };
 
 class Q_DECL_HIDDEN WSurfaceItemContentPrivate: public QQuickItemPrivate
@@ -230,44 +232,51 @@ public:
             buffer.reset();
             cleanTextureProvider();
             q->update();
+        } else {
+            // Detached views no longer receive commits, even if still live.
+            buffer.reset(buffer.get(), false);
         }
     }
 
     void init() {
         W_Q(WSurfaceItemContent);
 
+        importRetries = 0;
         QObject::connect(surface, &WSurface::beforeDestroy, q, [this] {
             invalidate();
         });
-        QObject::connect(surface, &WSurface::commit, q, [this] {
-            updateSurfaceState();
-        });
-
         Q_ASSERT(!updateTextureConnection);
         updateTextureConnection = QObject::connect(surface, &WSurface::commit,
-                                                   q, [q, this] (quint32 committedState) {
-            const bool bufferChanged = committedState & WLR_SURFACE_STATE_BUFFER;
+                                                   q, [this](quint32 state) { onCommit(state); });
 
-            if (bufferChanged && assignBuffer(surface->buffer()))
-                q->update();
-
-            if (Q_LIKELY((q->isVisible() || lastRendered) && live))
-                surface->scheduleFrameIfNeeded();
-        });
-
-        // The item is often attached after the surface has committed content:
-        // BufferRef is otherwise filled by commit events only, so seed it here.
-        // A surface swapped in with content already committed replaces the
-        // cached frame right away.
-        if (auto *initialBuffer = surface->buffer()) {
-            if (assignBuffer(initialBuffer))
-                q->update();
-        }
+        // A newly created preview needs the current image even if born frozen.
+        if (auto *initialBuffer = surface->buffer())
+            assignBuffer(initialBuffer);
 
         updateFrameDoneConnection();
         updateSurfaceState();
         rendered = true;
         lastRendered = true;
+    }
+
+    void onCommit(quint32 state)
+    {
+        // Keep source coordinates, offset and opacity with the frozen image.
+        // WSurface already owns the latest committed buffer for resume.
+        if (!live)
+            return;
+        W_Q(WSurfaceItemContent);
+        updateSurfaceState();
+        if (state & WLR_SURFACE_STATE_BUFFER) {
+            assignBuffer(surface->buffer());
+        } else if (auto *renderWindow = q->outputRenderWindow();
+                   renderWindow && usesVulkanRhi(renderWindow)
+                   && renderWindow->needsSurfaceDrawCallback(surface)) {
+            // A feedback-only commit still needs to register its draw callback.
+            q->update();
+        }
+        if (q->isVisible() || lastRendered)
+            surface->scheduleFrameIfNeeded();
     }
 
     void updateFrameDoneConnection() {
@@ -314,29 +323,41 @@ public:
             setAlphaModifier(alphaModifierState->multiplier);
 
         const auto bOffset = surface->bufferOffset();
-        if (bOffset != bufferOffset) {
-            bufferOffset = surface->bufferOffset();
+        const bool offsetChanged = bOffset != bufferOffset;
+        if (offsetChanged) {
+            bufferOffset = bOffset;
             Q_EMIT q->bufferOffsetChanged();
         }
 
-        if (bufferSourceBox != newBufferSourceBox) {
+        const bool sourceChanged = bufferSourceBox != newBufferSourceBox;
+        if (sourceChanged)
             Q_EMIT q->bufferSourceRectChanged();
+
+        // A viewport-only commit can select different texels without a
+        // buffer attach, resize or buffer damage. Sync the image node too.
+        if (sourceChanged || (offsetChanged && !ignoreBufferOffset)) {
+            if (live)
+                q->update();
         }
 
         const auto s = surface->size();
         q->setImplicitSize(s.width(), s.height());
     }
 
-    inline void swapBufferIfNeeded() {
-        if (pendingBuffer)
-            buffer = std::move(pendingBuffer);
-    }
+    void assignBuffer(wlr_buffer *newBuffer) {
+        W_Q(WSurfaceItemContent);
+        auto *renderWindow = q->outputRenderWindow();
+        const bool vulkan = usesVulkanRhi(renderWindow);
 
-    // Returns true when the item has to repaint.
-    bool assignBuffer(wlr_buffer *newBuffer) {
-        BufferRef &target = live ? buffer : pendingBuffer;
-        target.reset(newBuffer);
-        return live;
+        // The client re-attached a buffer: its producer may have written new
+        // content, so the next Vulkan sampling acquire must wait for a fresh
+        // producer fence instead of reusing the previous one. No-op on
+        // non-Vulkan renderers.
+        if (vulkan && renderWindow)
+            WRenderHelper::markBufferContentDirty(renderWindow->renderer(), newBuffer);
+
+        buffer.reset(newBuffer, live);
+        q->update();
     }
 
     inline void setDevicePixelRatio(qreal dpr) {
@@ -361,19 +382,20 @@ public:
     W_DECLARE_PUBLIC(WSurfaceItemContent)
     QPointer<WSurface> surface;
     QRectF bufferSourceBox;
+    int importRetries = 0;
     QPoint bufferOffset;
     qreal devicePixelRatio = 1.0;
     qreal alphaModifier = 1.0;
 
     QMetaObject::Connection frameDoneConnection;
     mutable WSGTextureProvider *textureProvider = nullptr;
-    BufferRef buffer;
-    BufferRef pendingBuffer;
+    SurfaceBufferRef buffer;
     mutable QMetaObject::Connection updateTextureConnection;
     bool dontCacheLastBuffer = false;
     bool live = true;
     bool ignoreBufferOffset = false;
     bool lastRendered = false;
+    bool feedbackCallbackActive = false;
     QAtomicInteger<bool> rendered = false;
 };
 
@@ -465,13 +487,8 @@ WSGTextureProvider *WSurfaceItemContent::wTextureProvider() const
         connect(this, &WSurfaceItemContent::smoothChanged,
                 d->textureProvider, &WSGTextureProvider::setSmooth);
 
-        if (d->surface) {
-            if (auto texture = wlr_surface_get_texture(d->surface->handle())) {
-                d->textureProvider->setTexture(texture, d->buffer.get());
-            } else {
-                d->textureProvider->setBuffer(d->buffer.get());
-            }
-        }
+        // The item's locked buffer can differ from the latest surface commit.
+        d->textureProvider->setBuffer(d->buffer.get());
     }
     return d->textureProvider;
 }
@@ -493,6 +510,13 @@ void WSurfaceItemContent::setCacheLastBuffer(bool newCacheLastBuffer)
     if (d->dontCacheLastBuffer == !newCacheLastBuffer)
         return;
     d->dontCacheLastBuffer = !newCacheLastBuffer;
+
+    if (d->dontCacheLastBuffer && !d->surface) {
+        d->buffer.reset();
+        d->cleanTextureProvider();
+        update();
+    }
+
     Q_EMIT cacheLastBufferChanged();
 }
 
@@ -508,9 +532,11 @@ void WSurfaceItemContent::setLive(bool live)
     if (d->live == live)
         return;
     d->live = live;
-    if (live) {
-        d->swapBufferIfNeeded();
-        update();
+    if (live && d->surface && isComponentComplete()) {
+        d->assignBuffer(d->surface->buffer());
+        d->updateSurfaceState();
+    } else {
+        d->buffer.reset(d->buffer.get(), false);
     }
     Q_EMIT liveChanged();
 }
@@ -533,6 +559,8 @@ void WSurfaceItemContent::setIgnoreBufferOffset(bool newIgnoreBufferOffset)
     if (d->ignoreBufferOffset == newIgnoreBufferOffset)
         return;
     d->ignoreBufferOffset = newIgnoreBufferOffset;
+    if (!d->bufferOffset.isNull())
+        update();
     Q_EMIT ignoreBufferOffsetChanged();
 }
 
@@ -568,8 +596,7 @@ class Q_DECL_HIDDEN WSGRenderFootprintNode: public QSGRenderNode
 {
 public:
     WSGRenderFootprintNode(WSurfaceItemContent *owner)
-        : QSGRenderNode()
-        , m_owner(owner)
+        : m_owner(owner)
     {
         setFlag(QSGNode::OwnedByParent); // parent is fixed, auto release
     }
@@ -587,6 +614,7 @@ public:
         return NoExternalRendering | BoundedRectRendering | DepthAwareRendering | OpaqueRendering;
     }
 
+public:
     QPointer<WSurfaceItemContent> m_owner;
 };
 
@@ -594,17 +622,48 @@ QSGNode *WSurfaceItemContent::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeD
 {
     W_D(WSurfaceItemContent);
 
-    auto tp = wTextureProvider();
-    if (d->live || !tp->texture()) {
-        auto texture = d->surface ? wlr_surface_get_texture(d->surface->handle()) : nullptr;
-        if (texture) {
-            tp->setTexture(texture, d->buffer.get());
-        } else {
-            tp->setBuffer(d->buffer.get());
-        }
+    const bool hadProvider = d->textureProvider;
+    auto *tp = wTextureProvider();
+    if (!tp) {
+        delete oldNode;
+        return nullptr;
+    }
+    const bool vulkanRhi = usesVulkanRhi(tp->window());
+    const bool hadNode = oldNode;
+    auto *owner = d->buffer.get();
+    auto *client = owner ? wlr_client_buffer_get(owner) : nullptr;
+    auto *expected = client ? client->texture : nullptr;
+    if (hadProvider && (d->live || !tp->texture() || tp->wlrBuffer() != owner)) {
+        if (!vulkanRhi && expected)
+            tp->setTexture(expected, owner);
+        else
+            tp->setBuffer(owner);
     }
 
+    // A failed GL import clears the wrapper. Vulkan may keep its old
+    // owner and texture instead. Neither can consume this commit's
+    // texels or report presentation of the new surface.
+    const bool imported = tp->window()->rhi() ? tp->hasTexture() : tp->texture() != nullptr;
+    if (Q_UNLIKELY(owner && (!imported || tp->wlrBuffer() != owner
+                             || (client && tp->qwTexture() != expected)))) {
+        d->feedbackCallbackActive = false;
+        tp->clearSurfaceContent();
+        if (d->importRetries < 3) {
+            ++d->importRetries;
+            tp->window()->retrySurfaceImport(this);
+        } else {
+            // A permanently unsupported buffer must not stall unrelated
+            // clients. Leave this node absent until its next update.
+            tp->setBuffer(nullptr);
+        }
+        delete oldNode;
+        return nullptr;
+    }
+    d->importRetries = 0;
+
     if (!tp->texture() || width() <= 0 || height() <= 0) {
+        if (vulkanRhi)
+            tp->clearSurfaceContent();
         delete oldNode;
         return nullptr;
     }
@@ -613,19 +672,60 @@ QSGNode *WSurfaceItemContent::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeD
     if (Q_UNLIKELY(!node)) {
         node = window()->createImageNode();
         node->setOwnsTexture(false);
-        QSGNode *fpnode = new WSGRenderFootprintNode(this);
-        node->appendChildNode(fpnode);
+        if (!vulkanRhi)
+            node->appendChildNode(new WSGRenderFootprintNode(this));
     }
 
     auto texture = tp->texture();
-    node->setTexture(texture);
-    const QRectF textureGeometry = d->bufferSourceBox;
-    node->setSourceRect(textureGeometry);
     const QRectF targetGeometry(d->ignoreBufferOffset ? QPointF() : d->bufferOffset, size());
+    const auto filtering = smooth() ? QSGTexture::Linear : QSGTexture::Nearest;
+    node->setTexture(texture);
+    node->setSourceRect(d->bufferSourceBox);
     node->setRect(targetGeometry);
-    node->setFiltering(smooth() ? QSGTexture::Linear : QSGTexture::Nearest);
+    node->setFiltering(filtering);
+    if (!vulkanRhi)
+        return node;
+
+    // presentation feedback / VKTRACE: register a node-keyed draw callback
+    // instead of adding a per-surface QSGRenderNode. The vendored batch
+    // renderer invokes it after the image node's batch is drawn, so it costs no
+    // extra draw and does not split neighbouring image batches.
+    auto *renderWindow = outputRenderWindow();
+    const bool wantDrawCallback = d->live && renderWindow && d->surface
+        && renderWindow->needsSurfaceDrawCallback(d->surface);
+    if (wantDrawCallback)
+        tp->setSurfaceContent(this, node);
+    else
+        tp->clearSurfaceContent();
+
+    if (hadNode && d->feedbackCallbackActive != wantDrawCallback)
+        node->markDirty(QSGNode::DirtyMaterial);
+    d->feedbackCallbackActive = wantDrawCallback;
 
     return node;
+}
+
+void WSurfaceItemContent::markContentDrawn()
+{
+    W_D(WSurfaceItemContent);
+    if (!d->live || !d->surface)
+        return;
+
+    auto *renderWindow = outputRenderWindow();
+    if (!renderWindow || !usesVulkanRhi(renderWindow))
+        return;
+
+    d->rendered = true;
+
+    if (!renderWindow->needsSurfaceDrawCallback(d->surface))
+        return;
+
+    auto *tp = d->textureProvider;
+    if (!tp)
+        return;
+
+    WVulkanTrace::surfaceFootprint(renderWindow, tp, tp->qwTexture(), d->surface);
+    renderWindow->markSurfaceTexturedForPresentation(d->surface);
 }
 
 void WSurfaceItemContent::releaseResources()
@@ -1696,6 +1796,9 @@ bool WSurfaceItem::setShellSurface(WToplevelSurface *surface)
 void WSurfaceItemContentPrivate::cleanTextureProvider()
 {
     if (textureProvider) {
+        feedbackCallbackActive = false;
+        textureProvider->clearSurfaceContent();
+
         // needs check window, because maybe this item's window always is nullptr,
         // so not call WSurfaceItemContent::releaseResources before destroy.
         if (window) {
@@ -1704,13 +1807,21 @@ void WSurfaceItemContentPrivate::cleanTextureProvider()
             public:
                 WSurfaceItemContentCleanupJob(QObject *object) : m_object(object) { }
                 void run() override {
-                    delete m_object;
+                    delete m_object.data();
                 }
-                QObject *m_object;
+                QPointer<QObject> m_object;
             };
 
-                   // Delay clean the textures on the next render after.
-            window->scheduleRenderJob(new WSurfaceItemContentCleanupJob(textureProvider),
+            auto *provider = textureProvider;
+            // If scene graph teardown wins the race with the scheduled job,
+            // delete the provider while QRhi is still alive. The job's
+            // QPointer then becomes null and is harmless when discarded.
+            QObject::connect(window, &QQuickWindow::sceneGraphInvalidated,
+                             provider, [provider] { delete provider; },
+                             Qt::DirectConnection);
+
+            // Delay clean the textures until rendering has finished.
+            window->scheduleRenderJob(new WSurfaceItemContentCleanupJob(provider),
                                       QQuickWindow::AfterRenderingStage);
         } else {
             delete textureProvider;

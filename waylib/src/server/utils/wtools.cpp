@@ -120,6 +120,7 @@ QImage::Format WTools::toImageFormat(uint32_t drmFormat)
         return QImage::Format_BGR888;
     case DRM_FORMAT_XRGB8888:
         return QImage::Format_RGB32;
+    case DRM_FORMAT_XBGR8888: // byte-ordered R,G,B,X on readback
     case DRM_FORMAT_RGBX8888:
         return QImage::Format_RGBX8888;
     case DRM_FORMAT_ARGB8888:

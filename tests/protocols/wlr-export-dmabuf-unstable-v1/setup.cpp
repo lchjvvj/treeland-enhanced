@@ -3,6 +3,8 @@
 
 #include "server-bridge.h"
 #include "core/waylandserver.h"
+#include "rootsurfacecontainer.h"
+#include "surface/surfacewrapper.h"
 
 #include <wbackend.h>
 #include <wlr_all.h>
@@ -10,6 +12,20 @@
 namespace {
 bool g_outputCreated = false;
 }
+
+#ifdef TREELAND_PROTOCOL_EXPECT_DMABUF_READY
+extern "C" void export_surface_visible(void *data)
+{
+    const auto surfaces = WaylandServer::instance()->rootSurfaceContainer()->surfaces();
+    for (const auto *surface : surfaces) {
+        if (surface->type() == SurfaceWrapper::Type::XdgToplevel && surface->isVisible()
+            && !surface->isWindowAnimationRunning() && surface->opacity() == 1) {
+            *static_cast<int *>(data) = 1;
+            return;
+        }
+    }
+}
+#endif
 
 void protocol_test_setup(WaylandServer *server)
 {

@@ -23,10 +23,12 @@ namespace {
 QObject *installQmlFileSelector(QQmlEngine *engine)
 {
     auto selector = new QQmlFileSelector(engine);
-    const auto api = QQuickWindow::graphicsApi();
+    QString backend = QStringLiteral("gles");
+    if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan)
+        backend = QStringLiteral("vulkan");
     selector->setExtraSelectors({
         QStringLiteral("treeland"),
-        api == QSGRendererInterface::Vulkan ? QStringLiteral("vulkan") : QStringLiteral("gles"),
+        backend,
     });
     return selector;
 }

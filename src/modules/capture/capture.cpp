@@ -20,6 +20,7 @@
 #include <woutputviewport.h>
 #include <wquickcursor.h>
 #include <wquicktextureproxy.h>
+#include <wbufferdumper.h>
 #include <wsubsurface.h>
 #include <wtools.h>
 
@@ -27,8 +28,11 @@
 #include <QQueue>
 #include <QQuickItemGrabResult>
 #include <QSGTextureProvider>
+#include <rhi/qrhi.h>
 
 #include <algorithm>
+#include <cstring>
+#include <memory>
 #include <utility>
 
 static inline QRectF scaledRect(const QRectF &rect, qreal devicePixelRatio)
@@ -68,7 +72,13 @@ void CaptureContextV1::setSource(CaptureSource *source, const QRect &captureRegi
         if (session()) {
             m_captureSource->disconnect(session());
         }
+        if (m_captureSource != source && m_captureSource->parent() == this)
+            m_captureSource->deleteLater();
     }
+    // The selector can disappear after selection. The context owns the
+    // selected image and buffer listener for the rest of the capture.
+    if (!source->parent())
+        source->setParent(this);
     m_captureSource = source;
     m_captureRegion = captureRegion;
     connect(m_captureSource,
@@ -126,7 +136,7 @@ void CaptureContextV1::onSelectSource()
 
 void CaptureContextV1::onCapture(treeland_capture_frame_v1 *frame)
 {
-    if (m_frame) {
+    if (m_frameRequested) {
         wl_client_post_implementation_error(wl_resource_get_client(m_handle->resource),
                                             "Cannot capture frame twice!");
         return;
@@ -136,36 +146,76 @@ void CaptureContextV1::onCapture(treeland_capture_frame_v1 *frame)
                                             "Source is not ready.");
         return;
     }
+    m_frameRequested = true;
     m_frame = frame;
-    auto notifyBuffer = [this] {
-        m_frame->sendBuffer(
-            WTools::drmToShmFormat(WTools::toDrmFormat(m_captureSource->image().format())),
-            source()->cropRect().width(),
-            source()->cropRect().height(),
-            source()->cropRect().width() * 4);
-        m_frame->sendBufferDone();
-        connect(m_frame,
-                &treeland_capture_frame_v1::copy,
-                this,
-                &CaptureContextV1::handleFrameCopy,
-                Qt::UniqueConnection);
-        connect(m_frame, &treeland_capture_frame_v1::beforeDestroy, this, [this] {
-            m_frame = nullptr;
-        });
-    };
+    // beforeDestroy invalidates the Wayland resource before deleteLater()
+    // clears the QPointer. A readback may still be waiting for renderEnd.
+    connect(frame, &treeland_capture_frame_v1::beforeDestroy, this, &CaptureContextV1::clearFrame);
     if (m_captureSource->imageValid()) {
-        notifyBuffer();
+        notifyFrameBuffer();
     } else {
-        connect(m_captureSource, &CaptureSource::imageReady, this, notifyBuffer);
+        connect(m_captureSource,
+                &CaptureSource::imageFailed,
+                this,
+                [this] {
+                    failFrame("because the one-shot capture image could not be created");
+                },
+                Qt::SingleShotConnection);
+        connect(m_captureSource, &CaptureSource::imageReady,
+                this, &CaptureContextV1::notifyFrameBuffer, Qt::SingleShotConnection);
     }
     Q_EMIT finishSelect();
 }
 
+void CaptureContextV1::notifyFrameBuffer()
+{
+    if (!m_frame)
+        return;
+    if (!m_captureSource || !m_captureSource->imageValid()) {
+        failFrame("without a valid source image");
+        return;
+    }
+    const QRect crop = m_captureSource->cropRect();
+    if (crop.isEmpty()) {
+        failFrame("for an empty crop rect");
+        return;
+    }
+    m_frame->sendBuffer(WTools::drmToShmFormat(WTools::toDrmFormat(m_captureSource->image().format())),
+                        crop.width(), crop.height(), crop.width() * 4);
+    m_frame->sendBufferDone();
+    connect(m_frame, &treeland_capture_frame_v1::copy, this, &CaptureContextV1::handleFrameCopy);
+}
+
+void CaptureContextV1::clearFrame()
+{
+    if (m_frame)
+        m_frame->disconnect(this);
+    m_frame = nullptr;
+    if (m_captureSource) {
+        disconnect(m_captureSource, &CaptureSource::imageReady, this, nullptr);
+        disconnect(m_captureSource, &CaptureSource::imageFailed, this, nullptr);
+    }
+}
+
+void CaptureContextV1::failFrame(const char *reason)
+{
+    if (!m_frame)
+        return;
+
+    qCWarning(lcTlCapture) << "Failing capture frame" << reason;
+    m_frame->sendFailed();
+    clearFrame();
+}
+
 void CaptureContextV1::handleFrameCopy(wlr_buffer *buffer)
 {
-    if (m_captureSource) {
-        m_captureSource->copyBuffer(buffer);
+    if (m_captureSource && m_frame) {
+        if (!m_captureSource->copyBuffer(buffer)) {
+            failFrame("because the client buffer copy failed");
+            return;
+        }
         m_frame->sendReady();
+        clearFrame();
     } else {
         wl_client_post_implementation_error(wl_resource_get_client(m_handle->resource),
                                             "Source is not ready, cannot capture.");
@@ -423,7 +473,7 @@ void CaptureManagerV1::onCaptureContextSelectSource()
 
 void CaptureManagerV1::clearContextInSelection(CaptureContextV1 *context)
 {
-    if (m_contextInSelection == context) {
+    if (context && m_contextInSelection == context) {
         if (m_contextInSelection->freeze()) {
             freezeAllCapturedSurface(false, context->mask());
         }
@@ -690,14 +740,20 @@ void CaptureSourceSelector::createImage()
                this,
                &CaptureSourceSelector::createImage);
     if (m_selectedSource) {
-        m_selectedSource->createImage();
         if (m_selectedSource->imageValid()) {
             releaseMaskSurface();
         } else {
             connect(m_selectedSource,
                     &CaptureSource::imageReady,
                     this,
-                    &CaptureSourceSelector::releaseMaskSurface);
+                    &CaptureSourceSelector::releaseMaskSurface,
+                    Qt::SingleShotConnection);
+            connect(m_selectedSource,
+                    &CaptureSource::imageFailed,
+                    this,
+                    &CaptureSourceSelector::releaseMaskSurface,
+                    Qt::SingleShotConnection);
+            m_selectedSource->createImage();
         }
     } else {
         releaseMaskSurface();
@@ -947,21 +1003,84 @@ QImage CaptureSource::image() const
     return m_image;
 }
 
+static QImage normalizeCaptureImage(QImage image)
+{
+    if (image.isNull())
+        return {};
+
+    if (image.format() != QImage::Format_ARGB32_Premultiplied)
+        image = image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+
+    return image;
+}
+
 void CaptureSource::createImage()
 {
-    if (m_sourceList.size() == 1 && m_sourceList.first().first) {
-        auto grabber = new WTextureCapturer(m_sourceList.first().second, this);
+    // The provider is a second interface of the item guarded by the QPointer.
+    if (m_sourceList.size() != 1 || !m_sourceList.first().first || !m_sourceList.first().second) {
+        qCWarning(lcTlCapture) << "Cannot create capture image from invalid source list"
+                               << "sourceCount" << m_sourceList.size();
+        Q_EMIT imageFailed();
+        return;
+    }
+
+    auto *provider = m_sourceList.first().second;
+    auto *renderWindow = provider->outputRenderWindow();
+    if (!renderWindow) {
+        Q_EMIT imageFailed();
+        return;
+    }
+    if (!renderWindow->rhi() || renderWindow->rhi()->backend() != QRhi::Vulkan) {
+        auto *grabber = new WTextureCapturer(provider, this);
         grabber->grabToImage()
-            .then([this](QImage image) {
+            .then(this, [this](QImage image) {
                 m_image = std::move(image);
                 Q_EMIT imageReady();
             })
-            .onFailed([](const std::exception &e) {
-                qCCritical(lcTlCapture) << e.what();
+            .onFailed(this, [this](const std::exception &e) {
+                qCWarning(lcTlCapture) << e.what();
+                Q_EMIT imageFailed();
             });
-    } else {
-        // TODO: support multiple sources
+        return;
     }
+
+    auto renderer = renderWindow->renderer();
+    auto buffer = sourceDMABuffer();
+    if (!buffer || !renderer) {
+        qCWarning(lcTlCapture) << "Cannot create capture image without source buffer or renderer"
+                               << "buffer" << buffer
+                               << "renderer" << renderer;
+        Q_EMIT imageFailed();
+        return;
+    }
+
+    if (!wlr_buffer_lock(buffer)) {
+        qCWarning(lcTlCapture) << "Failed to lock capture source buffer" << buffer;
+        Q_EMIT imageFailed();
+        return;
+    }
+
+    WBufferUnlockPtr bufferGuard(buffer);
+
+    QImage image;
+    const auto result = WBufferDumper::dumpBufferToImage(buffer, renderer, image);
+    if (result != WBufferDumper::DumpResult::Success) {
+        qCWarning(lcTlCapture) << "Failed to dump capture source buffer"
+                               << "result" << WBufferDumper::dumpResultToString(result)
+                               << "buffer" << buffer;
+        Q_EMIT imageFailed();
+        return;
+    }
+
+    image = normalizeCaptureImage(std::move(image));
+    if (image.isNull()) {
+        qCWarning(lcTlCapture) << "Capture source dump produced an invalid image";
+        Q_EMIT imageFailed();
+        return;
+    }
+
+    m_image = std::move(image);
+    Q_EMIT imageReady();
 }
 
 wlr_buffer *CaptureSource::sourceDMABuffer()
@@ -985,23 +1104,92 @@ wlr_buffer *CaptureSource::sourceDMABuffer()
     return buffer;
 }
 
-void CaptureSource::copyBuffer(wlr_buffer *buffer)
+bool CaptureSource::copyBuffer(wlr_buffer *buffer)
 {
-    Q_ASSERT(imageValid());
+    if (!imageValid() || !buffer) {
+        qCWarning(lcTlCapture) << "Cannot copy capture image without valid image or buffer"
+                               << "imageValid" << imageValid()
+                               << "buffer" << buffer;
+        return false;
+    }
+
     auto width = cropRect().width();
     auto height = cropRect().height();
+    if (width <= 0 || height <= 0) {
+        qCWarning(lcTlCapture) << "Cannot copy capture image with invalid crop rect"
+                               << cropRect();
+        return false;
+    }
+
+    // The client owns this wl_buffer and is not trusted to have allocated the
+    // size advertised by sendBuffer().  Validate the dimensions before any
+    // write so a smaller buffer cannot turn the row copy below into an
+    // out-of-bounds write in the compositor.
+    if (buffer->width < width || buffer->height < height) {
+        qCWarning(lcTlCapture) << "Client capture buffer is smaller than the crop rect"
+                               << "bufferSize" << QSize(buffer->width, buffer->height)
+                               << "cropSize" << QSize(width, height);
+        return false;
+    }
+
     uint32_t format;
     size_t stride;
     void *data;
-    wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_WRITE, &data, &format, &stride);
-    Q_ASSERT(stride == static_cast<size_t>(width) * 4); // For QImage
-    QImage img = image().copy(cropRect());
-    auto bufFormat = WTools::toImageFormat(format);
-    if (image().format() != bufFormat) {
-        img = image().convertToFormat(bufFormat);
+    const bool accessible = wlr_buffer_begin_data_ptr_access(buffer,
+                                                             WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
+                                                             &data,
+                                                             &format,
+                                                             &stride);
+    if (!accessible || !data) {
+        if (accessible)
+            wlr_buffer_end_data_ptr_access(buffer);
+        qCWarning(lcTlCapture) << "Failed to access client capture buffer for writing"
+                               << "buffer" << buffer;
+        return false;
     }
-    memcpy(data, img.constBits(), stride * height);
+
+    bool copied = false;
+    do {
+        auto bufFormat = WTools::toImageFormat(format);
+        if (bufFormat == QImage::Format_Invalid) {
+            qCWarning(lcTlCapture) << "Client capture buffer has unsupported format"
+                                   << "format" << format;
+            break;
+        }
+
+        QImage img = image().copy(cropRect());
+        if (img.isNull() || img.width() != width || img.height() != height) {
+            qCWarning(lcTlCapture) << "Failed to crop capture image"
+                                   << "cropRect" << cropRect()
+                                   << "imageSize" << image().size();
+            break;
+        }
+
+        if (img.format() != bufFormat)
+            img = img.convertToFormat(bufFormat);
+
+        if (img.isNull()) {
+            qCWarning(lcTlCapture) << "Failed to convert capture image to client buffer format"
+                                   << "format" << bufFormat;
+            break;
+        }
+
+        if (stride < static_cast<size_t>(img.bytesPerLine())) {
+            qCWarning(lcTlCapture) << "Client capture buffer stride is too small"
+                                   << "stride" << stride
+                                   << "imageStride" << img.bytesPerLine();
+            break;
+        }
+
+        auto dst = static_cast<uchar *>(data);
+        for (int y = 0; y < img.height(); ++y) {
+            memcpy(dst + stride * y, img.constScanLine(y), img.bytesPerLine());
+        }
+        copied = true;
+    } while (false);
+
     wlr_buffer_end_data_ptr_access(buffer);
+    return copied;
 }
 
 CaptureSourceOutput::CaptureSourceOutput(WOutputViewport *viewport)
@@ -1013,10 +1201,18 @@ CaptureSourceOutput::CaptureSourceOutput(WOutputViewport *viewport)
 wlr_buffer *CaptureSourceOutput::internalBuffer()
 {
     Q_ASSERT(m_sourceList.size() == 1);
-    if (m_sourceList.first().first && m_outputViewport->wTextureProvider())
-        return m_outputViewport->wTextureProvider()->wlrBuffer();
-    else
+    if (!m_sourceList.first().first || !m_outputViewport)
         return nullptr;
+
+    auto *renderWindow = m_sourceList.first().second->outputRenderWindow();
+    const bool vulkanRenderer = renderWindow && renderWindow->rhi()
+        && renderWindow->rhi()->backend() == QRhi::Vulkan;
+    if (vulkanRenderer)
+        return m_outputViewport->lastBuffer();
+
+    if (m_outputViewport->wTextureProvider())
+        return m_outputViewport->wTextureProvider()->wlrBuffer();
+    return nullptr;
 }
 
 QRect CaptureSourceOutput::cropRect() const
@@ -1045,12 +1241,20 @@ CaptureSourceRegion::CaptureSourceRegion(WOutputViewport *viewport, const QRect 
 
 wlr_buffer *CaptureSourceRegion::internalBuffer()
 {
-    if (m_sourceList.size() == 1 && m_sourceList.first().first
-        && m_sourceList.first().second->wTextureProvider()) {
-        return m_sourceList.first().second->wTextureProvider()->wlrBuffer();
-    } else {
+    if (m_sourceList.size() != 1 || !m_sourceList.first().first
+        || m_viewportRegions.isEmpty() || !m_viewportRegions.first().first) {
         return nullptr;
     }
+
+    auto *renderWindow = m_sourceList.first().second->outputRenderWindow();
+    const bool vulkanRenderer = renderWindow && renderWindow->rhi()
+        && renderWindow->rhi()->backend() == QRhi::Vulkan;
+    if (vulkanRenderer)
+        return m_viewportRegions.first().first->lastBuffer();
+
+    if (m_sourceList.first().second->wTextureProvider())
+        return m_sourceList.first().second->wTextureProvider()->wlrBuffer();
+    return nullptr;
 }
 
 CaptureSource::CaptureSourceType CaptureSourceRegion::sourceType()
@@ -1261,10 +1465,10 @@ void CaptureSourceSelector::releaseMaskSurface()
 {
     // Mask surface should be reparented before destruction.
     // If reparent in destructor, it's already marked as deleted in qml
-    disconnect(m_selectedSource,
-               &CaptureSource::imageReady,
-               this,
-               &CaptureSourceSelector::releaseMaskSurface);
+    if (m_selectedSource) {
+        disconnect(m_selectedSource, &CaptureSource::imageReady, this, &CaptureSourceSelector::releaseMaskSurface);
+        disconnect(m_selectedSource, &CaptureSource::imageFailed, this, &CaptureSourceSelector::releaseMaskSurface);
+    }
     if (m_savedContainer) {
         QQueue<QPointer<SurfaceWrapper>> q;
         q.enqueue(m_canvas);

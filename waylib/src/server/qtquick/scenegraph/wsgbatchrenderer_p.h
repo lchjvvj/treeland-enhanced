@@ -17,6 +17,7 @@
 // We mean it.
 //
 
+#include "wsgdamage_p.h"
 #include <private/qsgrenderer_p.h>
 #include <private/qsgdefaultrendercontext_p.h>
 #include <private/qsgnodeupdater_p.h>
@@ -37,7 +38,6 @@ QT_BEGIN_NAMESPACE
 
 namespace WSGBatchRenderer
 {
-
 #define QSG_RENDERER_COORD_LIMIT 1000000.0f
 
 inline quint8 wsgNodeMutabilityGroup(const QSGNode *node)
@@ -298,7 +298,12 @@ struct Element {
         node = n;
         isMaterialBlended = hasMaterialWithBlending(n);
         mutabilityGroup = wsgNodeMutabilityGroup(n);
+        updateDrawCallback();
     }
+
+    // Refreshes the node-keyed draw callback after the node's texture or
+    // material changes. With no registered callbacks this is a cheap no-op.
+    void updateDrawCallback();
 
     inline void ensureBoundsValid() {
         if (!boundsComputed)
@@ -317,6 +322,11 @@ struct Element {
     QRhiShaderResourceBindings *srb = nullptr;
     QRhiGraphicsPipeline *ps = nullptr;
     QRhiGraphicsPipeline *depthPostPassPs = nullptr;
+    // Image node and texture used as the key for a draw callback. Null when
+    // this element has no callback; the callback itself is looked up from the
+    // renderer's node registry when the batch is drawn.
+    const QSGNode *drawCallbackNode = nullptr;
+    const QSGTexture *drawCallbackTexture = nullptr;
 
     uint boundsComputed : 1;
     uint boundsOutsideFloatRange : 1;
@@ -397,6 +407,7 @@ struct StencilClipState
     StencilClipState() : drawCalls(1) { }
 
     bool updateStencilBuffer = false;
+    bool clearBeforeDraw = false;
     QRhiShaderResourceBindings *srb = nullptr;
     QRhiBuffer *vbuf = nullptr;
     QRhiBuffer *ibuf = nullptr;
@@ -410,6 +421,7 @@ struct StencilClipState
         quint32 vbufOffset;
         quint32 ibufOffset;
         quint32 ubufOffset;
+        bool compactBeforeDraw;
     };
     QDataBuffer<StencilDrawCall> drawCalls;
 
@@ -442,6 +454,7 @@ struct Batch
         isRenderNode = false;
         ubufDataValid = false;
         needsPurge = false;
+        hasDrawCallbacks = false;
         clipState.reset();
         blendConstant = QColor();
     }
@@ -462,6 +475,7 @@ struct Batch
     uint isRenderNode : 1;
     uint ubufDataValid : 1;
     uint needsPurge : 1;
+    uint hasDrawCallbacks : 1;
 
     mutable uint uploadedThisFrame : 1; // solely for debugging purposes
 
@@ -773,7 +787,13 @@ public:
     }
 
     bool usesDepthBuffer() const { return useDepthBuffer(); }
-    ShaderManager *shaderManager() const { return m_shaderManager; }
+    bool needsDepthStencil() const;
+    void setInlineState(const QSGClipNode *clip, PassStatus *owner)
+    {
+        m_inheritedClip = clip;
+        m_inlineOwner = owner;
+    }
+    PassStatus &passStatus();
 
 protected:
     void nodeChanged(QSGNode *node, QSGNode::DirtyState state) override;
@@ -821,6 +841,9 @@ private:
 
     friend class Updater;
     friend class RhiVisualizer;
+    QMatrix4x4 renderNodeMatrix(const RenderNodeElement *element) const;
+    void recordBatch(PreparedRenderBatch *batch);
+    void runNodeDrawCallbacks(const Batch *batch);
 
     void destroyGraphicsResources();
     void map(Buffer *buffer, quint32 byteSize, bool isIndexBuf = false);
@@ -858,7 +881,9 @@ private:
     ClipState::ClipType updateStencilClip(const QSGClipNode *clip);
     void updateClip(const QSGClipNode *clipList, const Batch *batch);
     void applyClipStateToGraphicsState();
-    QRhiGraphicsPipeline *buildStencilPipeline(const Batch *batch, bool firstStencilClipInBatch);
+    enum class StencilOp { Clear, Compact, Replace, Intersect };
+    QRhiGraphicsPipeline *buildStencilPipeline(const Batch *batch, StencilOp op);
+    void resetStencilMask(const Batch *batch, StencilOp op);
     void updateClipState(const QSGClipNode *clipList, Batch *batch);
     void enqueueStencilDraw(const Batch *batch);
     const QMatrix4x4 &matrixForRoot(Node *node);
@@ -895,6 +920,10 @@ private:
     bool m_partialRebuild;
     QSGNode *m_partialRebuildRoot;
     bool m_forceNoDepthBuffer;
+    int m_clipNodeCount = 0;
+    const QSGClipNode *m_inheritedClip = nullptr;
+    PassStatus *m_inlineOwner = nullptr;
+    PassStatus m_untracked;
 
     QHash<QSGRenderNode *, RenderNodeElement *> m_renderNodeElements;
     QDataBuffer<Batch *> m_opaqueBatches;
@@ -949,8 +978,11 @@ private:
     QRhiTexture *m_dummyTexture = nullptr;
 
     struct StencilClipCommonData {
+        QRhiGraphicsPipeline *clearPs = nullptr;
+        QRhiGraphicsPipeline *compactPs = nullptr;
         QRhiGraphicsPipeline *replacePs = nullptr;
         QRhiGraphicsPipeline *incrPs = nullptr;
+        QList<quint32> renderTargetDescription;
         QShader vs;
         QShader fs;
         QRhiVertexInputLayout inputLayout;
@@ -1009,6 +1041,12 @@ void Renderer::setStateForDepthPostPass()
 
 void Renderer::StencilClipCommonData::reset()
 {
+    delete clearPs;
+    clearPs = nullptr;
+
+    delete compactPs;
+    compactPs = nullptr;
+
     delete replacePs;
     replacePs = nullptr;
 

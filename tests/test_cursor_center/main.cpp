@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <QtTest>
 #include <wcursor.h>
+#include <wcursorimage.h>
 
 #include <wlr_all.h>
 
@@ -30,6 +31,21 @@ class CursorCenterTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void missingCursorSettingsUseDesktopDefaults()
+    {
+        // Compare with the installed theme, whose image and hotspot vary by distribution.
+        WCursorImage fallback, standard;
+        for (float scale : {1.0f, 1.25f, 2.0f}) {
+            fallback.setScale(scale);
+            standard.setScale(scale);
+            standard.setCursorTheme("default", 24);
+            fallback.setCursorTheme({}, 0);
+            QVERIFY(!standard.image().isNull());
+            QCOMPARE(fallback.image(), standard.image());
+            QCOMPARE(fallback.hotSpot(), standard.hotSpot());
+        }
+    }
+
     void cursorIsCenteredOnlyAtStartup()
     {
         const QString expectedPrimary = qEnvironmentVariable("TREELAND_TEST_PRIMARY_OUTPUT");

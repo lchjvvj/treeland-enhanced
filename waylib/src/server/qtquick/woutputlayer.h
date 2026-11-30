@@ -42,6 +42,7 @@ public:
     Q_DECLARE_FLAGS(Flags, Flag)
 
     explicit WOutputLayer(QQuickItem *parent);
+    ~WOutputLayer() override;
 
     static WOutputLayer *qmlAttachedProperties(QObject *target);
 
@@ -85,11 +86,13 @@ Q_SIGNALS:
     void cursorHotSpotChanged();
 
 private:
+    void viewportDestroyed(QObject *object);
     void setAccepted(bool accepted);
     bool isAccepted() const;
     bool setInHardware(WOutputViewport *output, bool isHardware);
 
     friend class OutputLayer;
+    friend class WOutputRenderWindow;
 };
 
 WAYLIB_SERVER_END_NAMESPACE

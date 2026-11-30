@@ -16,9 +16,12 @@
 #include <QQuickRenderTarget>
 #include <private/qsgrenderer_p.h>
 
+#include <optional>
+
 Q_MOC_INCLUDE(<private/qsgplaintexture_p.h>)
 
 QT_BEGIN_NAMESPACE
+class QRhiRenderTarget;
 class QSGPlainTexture;
 class QSGRenderContext;
 namespace WSGBatchRenderer {
@@ -30,6 +33,16 @@ struct pixman_region32;
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WSGTextureProvider;
+class VulkanMirrorProvider;
+
+// Results of one scene-graph walk over a render source. Both the Vulkan
+// backdrop decision in beginRender() and the texture-sampling preparation in
+// render() need the same traversal, so it runs once per source per pass.
+struct WActiveSourceItems {
+    QVector<WSGTextureProvider *> textureProviders;
+    bool hasRenderBufferBlitter = false;
+};
+
 class WAYLIB_SERVER_EXPORT WBufferRenderer : public QQuickItem
 {
     friend class WOutputRenderWindow;
@@ -69,15 +82,18 @@ public:
     WSGBatchRenderer::Renderer *currentBatchRenderer() const;
     qreal currentDevicePixelRatio() const;
     const QMatrix4x4 &currentWorldTransform() const;
+    const QTransform &currentSourceToPixels() const { return state.sourceToPixels; }
     wlr_buffer *currentBuffer() const;
     wlr_buffer *lastBuffer() const;
     QRhiTexture *currentRenderTarget() const;
+    QRhiRenderTarget *currentVulkanBackdropResumeTarget() const;
     bool isColorPreserved() const;
     const wlr_damage_ring *damageRing() const;
     wlr_damage_ring *damageRing();
 
     bool isTextureProvider() const override;
     QSGTextureProvider *textureProvider() const override;
+    QSGTextureProvider *outputTextureProvider() const;
     WSGTextureProvider *wTextureProvider() const;
 
     // True when the sources have changed since they were last rendered together.
@@ -87,9 +103,11 @@ public:
                      qreal devicePixelRatio,
                      RenderFlags flags = { },
                      WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare);
-    void render(int sourceIndex, const QMatrix4x4 &renderMatrix,
-                const QRectF &sourceRect = {}, const QRectF &targetRect = {});
-    void endRender();
+    bool render(int sourceIndex, const QMatrix4x4 &renderMatrix,
+                const QRectF &sourceRect = {}, const QRectF &targetRect = {},
+                std::optional<bool> preserveColorContents = std::nullopt);
+    void endRender(bool completed = true);
+    bool releaseCaptureBuffer();
     static QTransform inputMapToOutput(const QRectF &sourceRect, const QRectF &targetRect,
                                        const QSize &pixelSize, const qreal devicePixelRatio);
 
@@ -103,7 +121,8 @@ Q_SIGNALS:
 protected:
     wlr_buffer *beginRender(const QSize &pixelSize, qreal devicePixelRatio,
                             uint32_t format, RenderFlags flags = {},
-                            WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare);
+                            WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare,
+                            const wlr_output_state *pending = nullptr);
     void componentComplete() override;
 
 private:
@@ -126,6 +145,15 @@ private:
     Q_SLOT void markSceneDirty();
     void releaseResources() override;
     void cleanTextureProvider();
+    WSGTextureProvider *ensureProvider(std::unique_ptr<WSGTextureProvider> &provider) const;
+    bool isOutputRenderer() const;
+    bool isPrimaryOutputRendererForVulkan() const;
+    void setMirrorSource(bool enabled);
+    void publishOutput(WBufferRenderer *final);
+    bool mirrorReady() const;
+    void invalidateOutput();
+    void retireSwapchain(wlr_swapchain *swapchain, bool defer);
+    void cleanupRetiredResources(bool force = false);
 
     inline bool isRootItem(const QQuickItem *source) const {
         return nullptr == source;
@@ -139,6 +167,7 @@ private:
     WUniquePointer<wlr_swapchain> m_swapchain;
     WRenderHelper *m_renderHelper = nullptr;
     WPointer<wlr_buffer> m_lastBuffer;
+    QList<wlr_swapchain *> m_retiredSwapchains;
 
     struct RenderState {
         RenderFlags flags;
@@ -147,11 +176,21 @@ private:
         QSGRenderer *renderer;
         WSGBatchRenderer::Renderer *batchRenderer;
         QMatrix4x4 worldTransform;
+        QTransform sourceToPixels;
         QSize pixelSize;
         qreal devicePixelRatio;
         WBufferUnlockPtr buffer;
         WRenderHelper::RenderTarget renderTarget;
         QSGRenderTarget sgRenderTarget;
+        QSGRenderTarget preserveSgRenderTarget;
+        QSGRenderTarget activeSgRenderTarget;
+        QQuickRenderTarget preserveRenderTarget;
+        QQuickRenderTarget vulkanBackdropResumeRenderTarget;
+        QSGRenderTarget vulkanBackdropResumeSgRenderTarget;
+        // Overlay providers are resolved later, after plane assignment.
+        WActiveSourceItems primarySource;
+        bool vulkanBackdropActive = false;
+        bool renderBufferReleasedForCache = false;
         QRegion dirty;
     } state;
 
@@ -165,6 +204,12 @@ private:
     QList<Data> m_sourceList;
     WDamageRing m_damageRing;
     mutable std::unique_ptr<WSGTextureProvider> m_textureProvider;
+    // The GLES shadow pass reads m_textureProvider. Its result must never
+    // replace its own input, even on a state-only frame reusing the base.
+    mutable std::unique_ptr<WSGTextureProvider> m_outputProvider;
+    QPointer<WBufferRenderer> m_outputShadow;
+    mutable std::unique_ptr<VulkanMirrorProvider> m_mirrorProvider;
+    bool m_mirrorSource = false;
     QColor m_clearColor = Qt::transparent;
     bool m_sceneDirty = true;
     QList<QObject*> m_cacheBufferLocker;

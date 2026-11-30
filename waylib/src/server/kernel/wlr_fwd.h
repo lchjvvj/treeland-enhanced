@@ -165,8 +165,6 @@ struct wlr_touch_motion_event;
 struct wlr_touch_up_event;
 struct wlr_virtual_keyboard_manager_v1;
 struct wlr_virtual_keyboard_v1;
-struct wlr_vulkan_renderer;
-struct wlr_vulkan_texture;
 struct wlr_xcursor;
 struct wlr_xcursor_manager;
 struct wlr_xdg_decoration_manager_v1;

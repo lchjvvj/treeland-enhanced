@@ -64,11 +64,15 @@ public:
     wlr_renderer *renderer() const;
     wlr_swapchain *swapchain() const;
     wlr_allocator *allocator() const;
+    bool testState(const wlr_output_state *state) const;
     bool configurePrimarySwapchain(const QSize &size, uint32_t format,
                                    wlr_swapchain **swapchain,
-                                   bool doTest = true);
+                                   bool doTest = true,
+                                   wlr_swapchain **replacedSwapchain = nullptr,
+                                   const wlr_output_state *pending = nullptr);
     bool configureCursorSwapchain(const QSize &size, uint32_t format,
-                                  wlr_swapchain **swapchain);
+                                  wlr_swapchain **swapchain,
+                                  wlr_swapchain **replacedSwapchain = nullptr);
 
     wlr_output *handle() const;
 

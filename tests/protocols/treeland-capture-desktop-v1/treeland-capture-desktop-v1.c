@@ -11,6 +11,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -38,8 +39,10 @@ struct capture_client {
     uint32_t source_height;
     int buffer_received;
     int buffer_done;
+    int releases;
     int frame_ready;
     int frame_failed;
+    int short_buffer;
 };
 
 static void context_source_ready(void *data,
@@ -74,6 +77,13 @@ static const struct treeland_capture_context_v1_listener context_listener = {
     .source_failed = context_source_failed,
 };
 
+static void target_released(void *data, struct wl_buffer *buffer)
+{
+    struct capture_client *client = data;
+    if (buffer == client->target_buffer)
+        client->releases++;
+}
+
 static int create_target_buffer(struct capture_client *client)
 {
     const size_t size = (size_t)client->target_stride * client->target_height;
@@ -107,6 +117,8 @@ static int create_target_buffer(struct capture_client *client)
     wl_shm_pool_destroy(pool);
     if (!client->target_buffer)
         return 0;
+    static const struct wl_buffer_listener listener = { .release = target_released };
+    wl_buffer_add_listener(client->target_buffer, &listener, client);
     client->target_size = size;
     return 1;
 }
@@ -122,7 +134,8 @@ static void frame_buffer(void *data,
     if (client->buffer_received)
         return;
     client->target_format = format;
-    client->target_width = width;
+    // Keep the full allocation and stride. Only the declared width is short.
+    client->target_width = client->short_buffer && width > 1 ? width - 1 : width;
     client->target_height = height;
     client->target_stride = stride;
     client->buffer_received = create_target_buffer(client);
@@ -154,7 +167,7 @@ static void frame_ready(void *data, struct treeland_capture_frame_v1 *frame)
 static void frame_failed(void *data, struct treeland_capture_frame_v1 *frame)
 {
     (void)frame;
-    ((struct capture_client *)data)->frame_failed = 1;
+    ((struct capture_client *)data)->frame_failed++;
 }
 
 static const struct treeland_capture_frame_v1_listener frame_listener = {
@@ -202,6 +215,7 @@ static void cleanup(struct capture_client *client)
 int protocol_test_run(const char *socket_name)
 {
     struct capture_client client = { 0 };
+    client.short_buffer = getenv("CAPTURE_TEST_SHORT_BUFFER") != NULL;
     struct capture_desktop_selection_state selection = { 0 };
     struct capture_desktop_selection_state render = { 0 };
     int result = 1;
@@ -257,8 +271,23 @@ int protocol_test_run(const char *socket_name)
         if (wl_display_dispatch(client.connection.display) < 0)
             goto done;
     }
-    if (!client.frame_failed && client.buffer_received && client.buffer_done && target_is_opaque_red(&client))
+    if (wl_display_roundtrip(client.connection.display) < 0 || client.releases != 1) {
+        TEST_ERROR("capture: expected one target release, got %d\n", client.releases);
+        goto done;
+    }
+    if (client.short_buffer) {
+        if (client.frame_ready
+            || client.frame_failed != 1 || !client.buffer_received || !client.buffer_done
+            || client.target_width != 63 || client.target_height != 64 || client.target_stride != 256)
+            goto done;
+        for (size_t i = 0; i < client.target_size; ++i) {
+            if (((unsigned char *)client.target_data)[i] != 0)
+                goto done;
+        }
         result = 0;
+    } else if (!client.frame_failed && client.buffer_received && client.buffer_done && target_is_opaque_red(&client)) {
+        result = 0;
+    }
 
 done:
     if (result != 0) {

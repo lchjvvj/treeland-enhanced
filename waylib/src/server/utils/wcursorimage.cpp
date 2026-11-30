@@ -649,10 +649,15 @@ static inline bool matchCursorTheme(const wlr_xcursor_manager *manager,
     return manager && manager->name == name && manager->size == size;
 }
 
-void WCursorImage::setCursorTheme(const QByteArray &name, uint32_t size)
+void WCursorImage::setCursorTheme(const QByteArray &requestedName, uint32_t requestedSize)
 {
     Q_D(WCursorImage);
 
+    // When the session's theme settings are unavailable, resolve the desktop
+    // defaults before looking up a shared manager. wlroots' built-in fallback
+    // is only 10x16 physical pixels, even at double scale.
+    const auto name = requestedName.isEmpty() ? QByteArrayLiteral("default") : requestedName;
+    const auto size = requestedSize ? requestedSize : 24u;
     if (matchCursorTheme(d->manager.get(), name, size)) {
         return;
     }
@@ -672,7 +677,7 @@ void WCursorImage::setCursorTheme(const QByteArray &name, uint32_t size)
             wlr_xcursor_manager_create(name.constData(), size),
             wlr_xcursor_manager_destroy);
 
-    bool theme_loaded = wlr_xcursor_manager_load(d->manager.get(), d->scale);
+    const bool theme_loaded = d->manager && wlr_xcursor_manager_load(d->manager.get(), d->scale);
     if (!theme_loaded)
         qCCritical(lcWlCursorImage) << "Can't load cursor theme:" << name << ", size:" << size;
 
