@@ -677,7 +677,10 @@ bool WXWaylandSurface::isPopupLike() const
         | NET_WM_WINDOW_TYPE_POPUP_MENU
         | NET_WM_WINDOW_TYPE_COMBO
         | NET_WM_WINDOW_TYPE_TOOLTIP;
-    return d->windowTypes & popupTypes;
+    // Some override-redirect menus only set WM_TRANSIENT_FOR. A later
+    // window type takes precedence through updateWindowTypes().
+    return (d->windowTypes & popupTypes)
+        || (!d->windowTypes && isBypassManager() && d->isTransient());
 }
 
 WXWaylandSurface::DecorationsFlags WXWaylandSurface::decorationsFlags() const
@@ -801,8 +804,20 @@ void WXWaylandSurface::close()
     wlr_xwayland_surface_close(handle());
 }
 
+bool WXWaylandSurface::isInStack() const
+{
+    // Wayland map/unmap and X11 MapNotify/UnmapNotify can arrive separately.
+    // wlroots links only managed, mapped windows into the XWM stack.
+    auto *native = handle();
+    return native && !native->override_redirect && !native->withdrawn
+        && !wl_list_empty(&native->stack_link);
+}
+
 void WXWaylandSurface::restack(WXWaylandSurface *sibling, StackMode mode)
 {
+    if (!isInStack() || (sibling && (!sibling->isInStack() || sibling->xwayland() != xwayland())))
+        return;
+
     if (sibling) {
         wlr_xwayland_surface_restack(handle(), sibling->handle(), static_cast<xcb_stack_mode_t>(mode));
         return;

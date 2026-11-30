@@ -1878,8 +1878,16 @@ void SurfaceWrapper::updateVisible()
 void SurfaceWrapper::updateSubSurfaceStacking()
 {
     SurfaceWrapper *lastSurface = this;
+    auto *container = parentItem();
     for (auto surface : std::as_const(m_subSurfaces)) {
-        surface->stackAfter(lastSurface);
+        // A candidate panel in the popup container cannot anchor the next sibling.
+        if (!container || surface->parentItem() != container)
+            continue;
+        // Replay the existing order. Calling SurfaceWrapper::stackAfter()
+        // here could move entries in the list we are walking.
+        surface->QQuickItem::stackAfter(lastSurface);
+        surface->updateSubSurfaceStacking();
+        surface->restackWindowAnimationAbove();
         lastSurface = surface->stackLastSurface();
     }
 }
@@ -1900,8 +1908,15 @@ void SurfaceWrapper::ensureAboveParent()
     // Surface that should sit directly below this child: the previous sibling's
     // top-most surface, or the parent itself if this is the first child.
     const auto &siblings = m_parentSurface->m_subSurfaces;
-    int myPos = siblings.lastIndexOf(this);
-    SurfaceWrapper *below = (myPos > 0) ? siblings[myPos - 1]->stackLastSurface() : m_parentSurface;
+    const int myPos = siblings.lastIndexOf(this);
+    SurfaceWrapper *below = m_parentSurface;
+    for (int i = myPos - 1; i >= 0; --i) {
+        auto *candidate = siblings.at(i);
+        if (!candidate || candidate->parentItem() != parentItem())
+            continue;
+        below = candidate->stackLastSurface();
+        break;
+    }
     int belowIndex = children.indexOf(below);
     if (belowIndex == -1)
         return;
@@ -2187,6 +2202,15 @@ void SurfaceWrapper::itemChange(ItemChange change, const ItemChangeData &data)
 {
     if (change == ItemSceneChange) {
         updateSurfaceSizeRatio();
+#ifndef DISABLE_XWAYLAND
+    } else if (change == ItemVisibleHasChanged && m_type == Type::XWayland
+               && !m_isProxy && !m_wrapperAboutToRemove && surface() && surface()->mapped()) {
+        // A minimized window stays mapped in X11 and can still take clicks.
+        if (data.boolValue)
+            raiseXWaylandStacking();
+        else if (auto *x11 = qobject_cast<WXWaylandSurface *>(m_shellSurface.data()))
+            x11->restack(nullptr, WXWaylandSurface::XCB_STACK_MODE_BELOW);
+#endif
     }
 
     return QQuickItem::itemChange(change, data);
@@ -3157,8 +3181,13 @@ void SurfaceWrapper::closeSurface()
 
 SurfaceWrapper *SurfaceWrapper::stackFirstSurface() const
 {
-    return m_subSurfaces.isEmpty() ? const_cast<SurfaceWrapper *>(this)
-                                   : m_subSurfaces.first()->stackFirstSurface();
+    // The owner sits below its descendants. An unrelated window lowered
+    // before the family must not split the owner from its first dialog.
+    auto *first = const_cast<SurfaceWrapper *>(this);
+    auto *container = parentItem();
+    while (container && first->m_parentSurface && first->m_parentSurface->parentItem() == container)
+        first = first->m_parentSurface;
+    return first;
 }
 
 SurfaceWrapper *SurfaceWrapper::stackLastSurface() const
@@ -3199,9 +3228,8 @@ bool SurfaceWrapper::stackBefore(QQuickItem *item)
                 QQuickItem::stackBefore(item);
                 break;
             }
-            item = s->stackFirstSurface();
-
             if (m_parentSurface && m_parentSurface == s->m_parentSurface) {
+                // The sibling itself lies below its descendants.
                 QQuickItem::stackBefore(item);
 
                 int myIndex = m_parentSurface->m_subSurfaces.lastIndexOf(this);
@@ -3213,9 +3241,10 @@ bool SurfaceWrapper::stackBefore(QQuickItem *item)
                                                                                : siblingIndex);
                 break;
             }
+            item = s->stackFirstSurface();
         }
 
-        if (m_parentSurface) {
+        if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
             if (!m_parentSurface->stackBefore(item))
                 return false;
         } else {
@@ -3261,7 +3290,7 @@ bool SurfaceWrapper::stackAfter(QQuickItem *item)
             }
         }
 
-        if (m_parentSurface) {
+        if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
             if (!m_parentSurface->stackAfter(item))
                 return false;
         } else {
@@ -3279,9 +3308,15 @@ void SurfaceWrapper::stackToLast()
     if (!parentItem())
         return;
 
-    if (m_parentSurface) {
+    if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
         m_parentSurface->stackToLast();
-        stackAfter(m_parentSurface->stackLastSurface());
+        for (auto it = m_parentSurface->m_subSurfaces.crbegin();
+             it != m_parentSurface->m_subSurfaces.crend(); ++it) {
+            if ((*it)->parentItem() == parentItem()) {
+                stackAfter(*it);
+                break;
+            }
+        }
     } else {
         auto last = parentItem()->childItems().last();
         stackAfter(last);
@@ -3293,9 +3328,14 @@ void SurfaceWrapper::stackToFirst()
     if (!parentItem())
         return;
 
-    if (m_parentSurface) {
+    if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
         m_parentSurface->stackToFirst();
-        stackBefore(m_parentSurface->stackFirstSurface());
+        for (auto *sibling : std::as_const(m_parentSurface->m_subSurfaces)) {
+            if (sibling->parentItem() == parentItem()) {
+                stackBefore(sibling);
+                break;
+            }
+        }
     } else {
         auto first = parentItem()->childItems().first();
         stackBefore(first);
@@ -3936,7 +3976,8 @@ void SurfaceWrapper::updateXWaylandStackingState()
         return;
 
     const bool above = xwaylandSurface->isAbove();
-    const bool below = !above && xwaylandSurface->isBelow();
+    // A transient must stay above its owner even if it requests BELOW.
+    const bool below = !above && !m_parentSurface && xwaylandSurface->isBelow();
     setAlwaysOnBottom(below);
     setAlwaysOnTop(above);
     if (above) {
@@ -3944,6 +3985,8 @@ void SurfaceWrapper::updateXWaylandStackingState()
     } else if (below) {
         stackToFirst();
     }
+    // Changing or clearing a layer hint does not activate the window.
+    raiseXWaylandStacking();
 }
 
 void SurfaceWrapper::scheduleActiveXWaylandRaise()
@@ -3979,8 +4022,30 @@ void SurfaceWrapper::raiseActiveXWaylandStacking()
 
 void SurfaceWrapper::raiseXWaylandStacking()
 {
+    if (m_type != Type::XWayland || m_isProxy || !parentItem() || !isVisible())
+        return;
+
+    // stackToLast() moves the owner along with its transient. Move only
+    // the members of that family sharing this Qt stacking context.
+    auto *owner = this;
+    while (owner->m_parentSurface && owner->m_parentSurface->m_type == Type::XWayland
+           && owner->m_parentSurface->parentItem() == parentItem())
+        owner = owner->m_parentSurface;
+    owner->restackXWaylandFamily();
+}
+
+void SurfaceWrapper::restackXWaylandFamily()
+{
+    // Position the upper sibling before using it as the X11 anchor.
+    for (auto it = m_subSurfaces.crbegin(); it != m_subSurfaces.crend(); ++it) {
+        auto *child = *it;
+        if (child->m_type == Type::XWayland && child->parentItem() == parentItem())
+            child->restackXWaylandFamily();
+    }
+    if (m_wrapperAboutToRemove || m_isProxy || !isVisible() || !surface() || !surface()->mapped())
+        return;
     auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
-    if (!xwaylandSurface || xwaylandSurface->isBypassManager())
+    if (!xwaylandSurface || !xwaylandSurface->isInStack())
         return;
 
     // X11 has no stacking layers, and restacking above without a sibling puts
@@ -3998,27 +4063,36 @@ void SurfaceWrapper::raiseXWaylandStacking()
 
 SurfaceWrapper *SurfaceWrapper::lowestXWaylandSurfaceAbove() const
 {
-    if (!parentItem())
+    const auto *self = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
+    if (!parentItem() || !self)
         return nullptr;
 
     const int z = effectiveStackingZ();
     SurfaceWrapper *lowest = nullptr;
+    bool afterSelf = false;
     const auto children = parentItem()->childItems();
     for (auto *item : children) {
+        if (item == this) {
+            afterSelf = true;
+            continue;
+        }
         auto *wrapper = qobject_cast<SurfaceWrapper *>(item);
-        if (!wrapper || wrapper == this || wrapper->m_isProxy || wrapper->m_type != Type::XWayland
+        if (!wrapper || wrapper->m_isProxy || wrapper->m_type != Type::XWayland
+            || wrapper->m_wrapperAboutToRemove || !wrapper->isVisible()
             || !wrapper->surface() || !wrapper->surface()->mapped()) {
             continue;
         }
 
-        // Children are ordered bottom to top within a layer, so the first
-        // match of the lowest higher layer is the lowest one painted above.
+        // A restore or a layer change can leave a same-layer sibling above
+        // us. childItems() is bottom to top within each layer.
         const int wrapperZ = wrapper->effectiveStackingZ();
-        if (wrapperZ <= z || (lowest && wrapperZ >= lowest->effectiveStackingZ()))
+        if (wrapperZ < z || (wrapperZ == z && !afterSelf)
+            || (lowest && wrapperZ >= lowest->effectiveStackingZ()))
             continue;
 
         auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(wrapper->m_shellSurface.data());
-        if (xwaylandSurface && !xwaylandSurface->isBypassManager())
+        if (xwaylandSurface && xwaylandSurface->isInStack()
+            && xwaylandSurface->xwayland() == self->xwayland())
             lowest = wrapper;
     }
 

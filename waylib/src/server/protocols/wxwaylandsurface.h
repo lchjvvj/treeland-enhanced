@@ -124,6 +124,7 @@ public:
     ConfigureFlags requestConfigureFlags() const;
 
     bool isBypassManager() const;
+    bool isInStack() const;
     bool isAbove() const;
     bool isBelow() const;
     bool demandsAttention() const;

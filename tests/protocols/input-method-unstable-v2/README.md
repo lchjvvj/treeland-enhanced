@@ -16,6 +16,7 @@
 | --- | --- | --- | --- |
 | inactive 接受编辑状态 | 首个 input method 在未 `activate` 时依次 `commit_string`、`set_preedit_string`、`delete_surrounding_text`、`commit(0)` | 请求不造成协议错误，也不产生 input-method event；后续 active text-input 的 reset 语义由下一层 E 测试验证 | P |
 | popup 角色和销毁顺序 | 为无角色 `wl_surface` 调用 `get_input_popup_surface`，先销毁 popup 再销毁 surface | 创建和销毁均无协议错误 | P |
+| 同容器的嵌套子窗口 | 在同一父窗口下创建两个子窗口，其中一个再带子窗口。将另一个置顶、下沉，解除父子关系后再移至原父窗口下方 | Qt 场景顺序与逻辑子窗口列表一致；独立窗口下沉时不拆开父窗口和后代 | E |
 | focused text-input 的状态快照 | fake app 映射 xdg toplevel，并 enable text-input-v2，设置 surrounding text/content type/cursor rectangle | fake IM 收到 `activate`、`surrounding_text("abc",3,3)`、`text_change_cause(input_method)`、`content_type(auto_completion,email)` 和一个 `done` | E |
 | focused text-input 的 disable/再 enable | fake app 在仍 focused 时 `disable`，随后对同一 surface 再 `enable` | fake IM 先收到一次 `deactivate`，再收到第二次 `activate`；生产 helper 不残留旧 text-input | E |
 | IM 编辑结果回传应用 | fake IM 设置 delete、commit string、preedit 后 `commit(0)` | fake app 收到正确的 `delete_surrounding_text(1,2)`、`commit_string("committed")`、preedit string/cursor/styling | E |

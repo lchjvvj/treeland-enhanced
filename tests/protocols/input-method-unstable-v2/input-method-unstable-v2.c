@@ -21,6 +21,9 @@
 
 #include <xkbcommon/xkbcommon.h>
 
+extern int protocol_test_activate_toplevel(int index);
+extern int protocol_test_nested_dialog_stacking(int detached);
+
 // input-method-v2 references zwp_text_input_v3.change_cause, whose
 // input_method value is specified as zero. The v3 XML is not a test input.
 #define INPUT_METHOD_CHANGE_CAUSE_INPUT_METHOD 0u
@@ -362,6 +365,7 @@ int protocol_test_run(const char *socket_name)
     struct client_connection app = {0};
     struct client_connection im_connection = {0};
     struct xdg_toplevel_client toplevel = {0};
+    struct xdg_toplevel_client other_toplevel = {0};
     struct input_method_events first_events = {0};
     struct input_method_events second_events = {0};
     struct input_method_events third_events = {0};
@@ -395,7 +399,12 @@ int protocol_test_run(const char *socket_name)
     virtual_keyboard_manager = client_bind(&app, "zwp_virtual_keyboard_manager_v1",
                                                   &zwp_virtual_keyboard_manager_v1_interface, 1);
     if (!app_seat || !text_manager || !virtual_keyboard_manager
-        || !xdg_toplevel_client_create(&app, &toplevel))
+        || !xdg_toplevel_client_create(&app, &toplevel)
+        || !xdg_toplevel_client_create(&app, &other_toplevel))
+        goto failed;
+    // Mapping the second toplevel may steal activation; make the text-input
+    // window the focused one before exercising the input method.
+    if (!protocol_test_activate_toplevel(0) || wl_display_roundtrip(app.display) < 0)
         goto failed;
     text_input = zwp_text_input_manager_v2_get_text_input(text_manager, app_seat);
     if (!text_input)
@@ -600,6 +609,25 @@ int protocol_test_run(const char *socket_name)
         goto failed;
     stage = 13;
 
+    struct xdg_toplevel_client sibling = {0}, nested = {0};
+    xdg_toplevel_set_parent(other_toplevel.toplevel, toplevel.toplevel);
+    if (!xdg_toplevel_client_create_pending(&app, &sibling))
+        goto failed;
+    xdg_toplevel_set_parent(sibling.toplevel, toplevel.toplevel);
+    if (!xdg_toplevel_client_complete_map(&app, &sibling)
+        || !xdg_toplevel_client_create_pending(&app, &nested))
+        goto failed;
+    xdg_toplevel_set_parent(nested.toplevel, other_toplevel.toplevel);
+    if (!xdg_toplevel_client_complete_map(&app, &nested)
+        || wl_display_roundtrip(app.display) < 0 || !protocol_test_nested_dialog_stacking(0))
+        goto failed;
+    stage = 14;
+    xdg_toplevel_set_parent(sibling.toplevel, NULL);
+    if (wl_display_roundtrip(app.display) < 0 || !protocol_test_nested_dialog_stacking(1))
+        goto failed;
+    xdg_toplevel_client_destroy(&nested);
+    xdg_toplevel_client_destroy(&sibling);
+
     zwp_input_method_v2_destroy(fourth);
     zwp_input_method_manager_v2_destroy(manager);
     zwp_text_input_v2_destroy(text_input);
@@ -609,6 +637,7 @@ int protocol_test_run(const char *socket_name)
     wl_seat_destroy(im_seat);
     wl_compositor_destroy(im_compositor);
     wl_seat_destroy(app_seat);
+    xdg_toplevel_client_destroy(&other_toplevel);
     xdg_toplevel_client_destroy(&toplevel);
     client_disconnect(&im_connection);
     client_disconnect(&app);

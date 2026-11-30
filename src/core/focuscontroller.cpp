@@ -25,6 +25,7 @@
 #include <wlr_all.h>
 
 #include <QDateTime>
+#include <QPointer>
 
 FocusController::FocusController(WaylandServer *server)
     : QObject(server)
@@ -84,7 +85,7 @@ void FocusController::activateSurface(SurfaceWrapper *wrapper,
     }
 
     if (!wrapper || wrapper->hasActiveCapability()) {
-        setActivatedSurface(wrapper, seat, raise);
+        setActivatedSurface(wrapper, seat, raise, reason);
     } else {
         qCCritical(lcTlShell)
             << "Trying to activate a surface which doesn't have ActiveCapability!";
@@ -167,7 +168,8 @@ SurfaceWrapper *FocusController::activatedSurface() const
     return seatContainer ? seatContainer->activatedSurface() : nullptr;
 }
 
-void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WSeat *seat, bool raise)
+void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WSeat *seat,
+                                          bool raise, Qt::FocusReason reason)
 {
     if (newActivateSurface && !m_server->sessionManager()->isActiveWindow(newActivateSurface))
         return;
@@ -177,16 +179,38 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
     }
 
     WSeat *targetSeat = seat ? seat : m_server->seat();
-    auto *seatContainer = m_server->rootContainer()->getSeatContainerOrDefault(targetSeat);
+    const QPointer<SeatSurfaceManager> seatContainer =
+        m_server->rootContainer()->getSeatContainerOrDefault(targetSeat);
     if (!seatContainer) {
         qCWarning(lcTlCore) << "Cannot set activated surface: no seat container for seat"
                             << targetSeat;
         return;
     }
 
-    if (seatContainer->activatedSurface() == newActivateSurface) {
+    const QPointer<SurfaceWrapper> target = newActivateSurface;
+    const QPointer<SurfaceWrapper> previous = seatContainer->activatedSurface();
+    bool unchanged = previous == target;
+#ifndef DISABLE_XWAYLAND
+    // Focus fallback deliberately leaves the window in place. A later
+    // click on its exposed part must still raise it in both stacks.
+    if (unchanged && raise && reason == Qt::MouseFocusReason && target
+        && target->type() == SurfaceWrapper::Type::XWayland && !target->isXWaylandBypassManager())
+        unchanged = false;
+#endif
+    if (unchanged)
         return;
+
+    if (raise && target) {
+        target->stackToLast();
+        if (!target || !seatContainer || seatContainer->activatedSurface() != previous)
+            return;
+#ifndef DISABLE_XWAYLAND
+        target->raiseXWaylandStacking();
+#endif
     }
+
+    if (previous == target)
+        return;
 
     const bool isPrimarySeat = (targetSeat == m_server->seat());
     auto *oldPrimarySurface = isPrimarySeat ? activatedSurface() : nullptr;
@@ -195,16 +219,6 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
         oldPrimarySurface->setActivate(false);
 
     bool wasShowingDesktop = false;
-
-    if (newActivateSurface) {
-        Q_ASSERT(newActivateSurface->showOnWorkspace(m_server->workspace()->current()->id()));
-        if (raise) {
-            newActivateSurface->stackToLast();
-#ifndef DISABLE_XWAYLAND
-            newActivateSurface->raiseXWaylandStacking();
-#endif
-        }
-    }
 
     if (newActivateSurface) {
         if (m_server->showDesktopState() == ShowDesktop::State::Show) {
@@ -219,7 +233,7 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
 
     // SeatSurfaceManager emits activatedSurfaceChanged, and RootSurfaceContainer forwards
     // it for the primary seat. Do not emit WaylandServer::activatedSurfaceChanged again here.
-    seatContainer->setActivatedSurface(newActivateSurface, Qt::OtherFocusReason);
+    seatContainer->setActivatedSurface(newActivateSurface, reason);
 
     // This also restores keyboard focus on the other seats; the caller's subsequent
     // requestKeyboardFocus() only covers the target seat.
