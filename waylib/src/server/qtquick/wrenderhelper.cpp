@@ -2580,6 +2580,64 @@ constexpr const char *GraphicsApiName(QSGRendererInterface::GraphicsApi api)
     }
 }
 
+static WRenderHelper::RendererBackendInfo s_rendererBackendInfo;
+
+const WRenderHelper::RendererBackendInfo &WRenderHelper::rendererBackendInfo()
+{
+    return s_rendererBackendInfo;
+}
+
+static bool isSoftwareGLES2Renderer(wlr_renderer *renderer)
+{
+    if (!renderer || !wlr_renderer_is_gles2(renderer))
+        return false;
+
+    auto *egl = wlr_gles2_renderer_get_egl(renderer);
+    if (!egl)
+        return false;
+
+    EGLDisplay display = wlr_egl_get_display(egl);
+    EGLContext context = wlr_egl_get_context(egl);
+    if (display == EGL_NO_DISPLAY || context == EGL_NO_CONTEXT)
+        return false;
+
+    const EGLContext previousContext = eglGetCurrentContext();
+    const EGLDisplay previousDisplay = eglGetCurrentDisplay();
+    const EGLSurface previousDrawSurface = eglGetCurrentSurface(EGL_DRAW);
+    const EGLSurface previousReadSurface = eglGetCurrentSurface(EGL_READ);
+
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context))
+        return false;
+
+    const auto rendererName = glGetString(GL_RENDERER);
+    const auto vendorName = glGetString(GL_VENDOR);
+    qCDebug(lcWlRenderHelper) << "GLES2 renderer:"
+                              << (rendererName ? reinterpret_cast<const char *>(rendererName) : "<null>")
+                              << "vendor:"
+                              << (vendorName ? reinterpret_cast<const char *>(vendorName) : "<null>");
+
+    const auto containsSoftwareName = [](const GLubyte *name) {
+        if (!name)
+            return false;
+        const QByteArray value = QByteArray(reinterpret_cast<const char *>(name)).toLower();
+        return value.contains("llvmpipe")
+            || value.contains("softpipe")
+            || value.contains("swrast")
+            || value.contains("software");
+    };
+
+    const bool software = containsSoftwareName(rendererName) || containsSoftwareName(vendorName);
+
+    if (previousContext != EGL_NO_CONTEXT) {
+        eglMakeCurrent(previousDisplay, previousDrawSurface, previousReadSurface,
+                       previousContext);
+    } else {
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+
+    return software;
+}
+
 // wlroots only exposes the render formats through its renderer implementation.
 const wlr_drm_format_set *WRenderHelper::renderFormats(wlr_renderer *renderer)
 {
@@ -2588,25 +2646,162 @@ const wlr_drm_format_set *WRenderHelper::renderFormats(wlr_renderer *renderer)
     return renderer->impl->get_render_formats(renderer);
 }
 
+#ifdef ENABLE_VULKAN_RENDER
+static bool vulkanDeviceHasExtension(VkPhysicalDevice phdev, const char *name)
+{
+    uint32_t count = 0;
+    if (vkEnumerateDeviceExtensionProperties(phdev, nullptr, &count, nullptr) != VK_SUCCESS)
+        return false;
+
+    QVarLengthArray<VkExtensionProperties> properties(count);
+    if (count > 0
+        && vkEnumerateDeviceExtensionProperties(phdev, nullptr, &count,
+                                                properties.data()) != VK_SUCCESS) {
+        return false;
+    }
+
+    for (const auto &property : std::as_const(properties)) {
+        if (std::strcmp(property.extensionName, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool probeVulkanDevice(wlr_renderer *renderer, WRenderHelper::RendererBackendInfo *info)
+{
+    Q_ASSERT(renderer && wlr_renderer_is_vk(renderer));
+
+    auto phdev = wlr_vk_renderer_get_physical_device(renderer);
+    VkPhysicalDeviceProperties props = {};
+    vkGetPhysicalDeviceProperties(phdev, &props);
+
+    info->deviceName = QString::fromUtf8(props.deviceName);
+    info->apiVersion = props.apiVersion;
+    info->driverVersion = props.driverVersion;
+
+    const QString lowerDeviceName = info->deviceName.toLower();
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU
+        || lowerDeviceName.contains(QStringLiteral("llvmpipe"))
+        || lowerDeviceName.contains(QStringLiteral("lavapipe"))
+        || lowerDeviceName.contains(QStringLiteral("swiftshader"))) {
+        info->reason = QStringLiteral("Vulkan device %1 is a software device")
+                           .arg(info->deviceName);
+        return false;
+    }
+
+    // NVIDIA's proprietary driver and Nouveau/NVK share the PCI vendor ID.
+    // Keep pre-1.3 NVIDIA devices off the automatic Vulkan path; explicit
+    // backend selection remains available for troubleshooting.
+    constexpr quint32 nvidiaVendorId = 0x10DE;
+    if (props.vendorID == nvidiaVendorId && props.apiVersion < VK_API_VERSION_1_3) {
+        info->reason =
+            QStringLiteral("NVIDIA Vulkan device %1 reports API %2.%3.%4, requires 1.3 or newer")
+                .arg(info->deviceName)
+                .arg(VK_VERSION_MAJOR(props.apiVersion))
+                .arg(VK_VERSION_MINOR(props.apiVersion))
+                .arg(VK_VERSION_PATCH(props.apiVersion));
+        return false;
+    }
+
+    if (props.apiVersion < VK_API_VERSION_1_1) {
+        info->reason = QStringLiteral("Vulkan device %1 reports API %2.%3.%4, requires 1.1 or newer")
+                           .arg(info->deviceName)
+                           .arg(VK_VERSION_MAJOR(props.apiVersion))
+                           .arg(VK_VERSION_MINOR(props.apiVersion))
+                           .arg(VK_VERSION_PATCH(props.apiVersion));
+        return false;
+    }
+
+    // dde-wlroots deliberately targets Vulkan 1.1 plus named extensions
+    // (render/vulkan/vulkan.c), not core-only 1.2/1.3. Check the complete set
+    // here so the auto-selection failure reason is the real requirement rather
+    // than a later wlr_renderer creation failure. This is only the Vulkan
+    // backend prerequisite; the optional scanout-fence optimization is probed
+    // later by the Vulkan backend and must not reject the backend here.
+    static const char *const requiredExtensions[] = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+        VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+        VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
+    };
+    for (const char *extension : requiredExtensions) {
+        if (!vulkanDeviceHasExtension(phdev, extension)) {
+            info->reason = QStringLiteral("Vulkan device %1 is missing %2")
+                               .arg(info->deviceName, QString::fromLatin1(extension));
+            return false;
+        }
+    }
+
+    // Qt's imported-device path assumes vertexAttribDivisor is enabled
+    // whenever it adopts a VkDevice (it cannot inspect the enabled feature
+    // set). dde-wlroots only enables the feature when the physical device
+    // reports it, so reject devices where the extension exists but the
+    // feature is unsupported.
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisorFeatures = {};
+    divisorFeatures.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 features = {};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &divisorFeatures;
+    vkGetPhysicalDeviceFeatures2(phdev, &features);
+    if (!divisorFeatures.vertexAttributeInstanceRateDivisor) {
+        info->reason = QStringLiteral("Vulkan device %1 does not enable vertexAttributeInstanceRateDivisor")
+                           .arg(info->deviceName);
+        return false;
+    }
+
+    info->reason.clear();
+    return true;
+}
+
+#else
+static bool probeVulkanDevice(wlr_renderer *, WRenderHelper::RendererBackendInfo *) { return false; }
+#endif
+
 void WRenderHelper::setupRendererBackend(wlr_backend *testBackend)
 {
     resetGraphicsApiCache();
+    s_rendererBackendInfo = {};
+
     const auto wlrRenderer = qgetenv("WLR_RENDERER");
+    s_rendererBackendInfo.userSpecified = !wlrRenderer.isEmpty();
+    s_rendererBackendInfo.requestedBackend = wlrRenderer.isEmpty()
+        ? QByteArray()
+        : QByteArrayLiteral("WLR_RENDERER=") + wlrRenderer;
 
     if (wlrRenderer == "auto" || wlrRenderer.isEmpty()) {
         if (qEnvironmentVariableIsSet("QSG_RHI_BACKEND")
             || (qEnvironmentVariableIsSet("QT_QUICK_BACKEND")
                 && qgetenv("QT_QUICK_BACKEND") != "rhi")) {
-            // when environment variable Q*_BACKEND was set, should defer to
-            // the env variable for the graphics API.
-            WVulkanTrace::activate(getGraphicsApi() == QSGRendererInterface::Vulkan);
+            // When a Qt backend was requested explicitly, defer to it.
+            s_rendererBackendInfo.userSpecified = true;
+            if (qEnvironmentVariableIsSet("QSG_RHI_BACKEND")) {
+                s_rendererBackendInfo.requestedBackend =
+                    QByteArrayLiteral("QSG_RHI_BACKEND=") + qgetenv("QSG_RHI_BACKEND");
+            } else {
+                s_rendererBackendInfo.requestedBackend =
+                    QByteArrayLiteral("QT_QUICK_BACKEND=") + qgetenv("QT_QUICK_BACKEND");
+            }
+            s_rendererBackendInfo.api = getGraphicsApi();
+            if (s_rendererBackendInfo.api == QSGRendererInterface::Vulkan && !hasVulkanSupport())
+                qCFatal(lcWlRenderHelper) << "The selected Qt Vulkan backend requires wlroots Vulkan support";
+            s_rendererBackendInfo.reason = QStringLiteral("Qt graphics API environment");
+            WVulkanTrace::activate(s_rendererBackendInfo.api == QSGRendererInterface::Vulkan);
             return;
         }
 
-        QList<QSGRendererInterface::GraphicsApi> apiList = {
-            QSGRendererInterface::OpenGL,
-            QSGRendererInterface::Software
-        };
+        QList<QSGRendererInterface::GraphicsApi> apiList;
+        if (hasVulkanSupport())
+            apiList << QSGRendererInterface::Vulkan;
+        apiList << QSGRendererInterface::OpenGL
+                << QSGRendererInterface::Software;
+
         wl_display *display = nullptr;
         if (!testBackend) {
             display = wl_display_create();
@@ -2618,28 +2813,74 @@ void WRenderHelper::setupRendererBackend(wlr_backend *testBackend)
 
             wlr_backend_start(testBackend);
         }
-        QQuickWindow::setGraphicsApi(WRenderHelper::probe(testBackend, apiList));
+
+        const auto api = WRenderHelper::probe(testBackend, apiList);
+        s_rendererBackendInfo.api = api;
+        if (api == QSGRendererInterface::Unknown) {
+            if (display) {
+                wlr_backend_destroy(testBackend);
+                wl_display_destroy(display);
+            }
+            qCFatal(lcWlRenderHelper)
+                << "No usable wlroots renderer"
+                << "reason" << s_rendererBackendInfo.reason;
+        }
+        QQuickWindow::setGraphicsApi(api);
+        const bool qmlApiMatches = api == QSGRendererInterface::Software
+            ? QQuickWindow::sceneGraphBackend() == QLatin1String("software")
+            : QQuickWindow::graphicsApi() == api;
+        if (!qmlApiMatches) {
+            qCWarning(lcWlRenderHelper) << "QML graphics API did not follow the selected backend"
+                                        << "selected" << GraphicsApiName(api)
+                                        << "actual" << GraphicsApiName(QQuickWindow::graphicsApi());
+        }
 
         if (display) {
             wlr_backend_destroy(testBackend);
             wl_display_destroy(display);
         }
     } else if (wlrRenderer == "gles2") {
-        qCInfo(lcWlRenderHelper) << "Using explicit WLR_RENDERER=gles2 with Qt OpenGL scene graph";
+        s_rendererBackendInfo.api = QSGRendererInterface::OpenGL;
+        s_rendererBackendInfo.reason = QStringLiteral("explicit WLR_RENDERER=gles2");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
     } else if (wlrRenderer == "vulkan") {
         if (!hasVulkanSupport())
             qCFatal(lcWlRenderHelper) << "WLR_RENDERER=vulkan requires Vulkan support in Qt and wlroots";
+        s_rendererBackendInfo.api = QSGRendererInterface::Vulkan;
+        s_rendererBackendInfo.reason = QStringLiteral("explicit WLR_RENDERER=vulkan");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Vulkan) {
+            qCFatal(lcWlRenderHelper)
+                << "WLR_RENDERER=vulkan did not select the QML Vulkan RHI backend"
+                << "actual" << GraphicsApiName(QQuickWindow::graphicsApi());
+        }
     } else if (wlrRenderer == "pixman") {
-        qCInfo(lcWlRenderHelper) << "Using explicit WLR_RENDERER=pixman with Qt software scene graph";
+        s_rendererBackendInfo.api = QSGRendererInterface::Software;
+        s_rendererBackendInfo.reason = QStringLiteral("explicit WLR_RENDERER=pixman");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     } else {
-        qCCritical(lcWlRenderHelper) << "Unknown or unsupported WLR_RENDERER:" << wlrRenderer;
-        qFatal() << "Unknown/Unsupported wlr renderer: " << wlrRenderer;
+        qCFatal(lcWlRenderHelper) << "Unknown or unsupported WLR_RENDERER:" << wlrRenderer;
     }
 
-    WVulkanTrace::activate(getGraphicsApi() == QSGRendererInterface::Vulkan);
+    WVulkanTrace::activate(s_rendererBackendInfo.api == QSGRendererInterface::Vulkan);
+}
+
+static bool canImportSwapchainBuffer(wlr_allocator *allocator, wlr_renderer *renderer,
+                                     const wlr_drm_format_set *formats)
+{
+    for (size_t i = 0; i < formats->len; ++i) {
+        WUniquePointer<wlr_swapchain> swapchain(
+            wlr_swapchain_create(allocator, 1000, 800, &formats->formats[i]));
+        if (!swapchain)
+            continue;
+        WBufferUnlockPtr buffer(wlr_swapchain_acquire(swapchain.get()));
+        if (!buffer)
+            continue;
+        WUniquePointer<wlr_texture> texture(wlr_texture_from_buffer(renderer, buffer.get()));
+        if (texture)
+            return true;
+    }
+    return false;
 }
 
 QSGRendererInterface::GraphicsApi WRenderHelper::probe(wlr_backend *testBackend, const QList<QSGRendererInterface::GraphicsApi> &apiList)
@@ -2649,41 +2890,62 @@ QSGRendererInterface::GraphicsApi WRenderHelper::probe(wlr_backend *testBackend,
     for (auto api : std::as_const(apiList)) {
         WUniquePointer<wlr_renderer> renderer(createRenderer(testBackend, api));
         if (!renderer) {
+            s_rendererBackendInfo.reason = QStringLiteral("wlroots %1 renderer creation failed")
+                                               .arg(GraphicsApiName(api));
             qCInfo(lcWlRenderHelper) << GraphicsApiName(api) << " api failed to create wlr_renderer";
             continue;
         }
 
-        const wlr_drm_format_set *formats = wlr_renderer_get_texture_formats(renderer.get(), WLR_BUFFER_CAP_DMABUF);
-
-        if (formats && formats->len == 0) {
-            qCInfo(lcWlRenderHelper) << GraphicsApiName(api) << " api don't support any format";
+        if (api == QSGRendererInterface::OpenGL && isSoftwareGLES2Renderer(renderer.get())) {
+            s_rendererBackendInfo.reason =
+                QStringLiteral("only a software OpenGL renderer (llvmpipe) is available");
+            qCInfo(lcWlRenderHelper) << GraphicsApiName(api) << " api is a software renderer";
             continue;
         }
 
-        // TODO: how to test when formats gets NULL
+        const auto *formats = wlr_renderer_get_texture_formats(renderer.get(), WLR_BUFFER_CAP_DMABUF);
+        const wlr_drm_format_set *outputFormats = nullptr;
+        if (api == QSGRendererInterface::Vulkan) {
+            if (!probeVulkanDevice(renderer.get(), &s_rendererBackendInfo)) {
+                qCInfo(lcWlRenderHelper) << "Vulkan probe rejected:" << s_rendererBackendInfo.reason;
+                continue;
+            }
+            outputFormats = renderFormats(renderer.get());
+            if (!outputFormats || !outputFormats->len) {
+                s_rendererBackendInfo.reason =
+                    QStringLiteral("Vulkan device exposes no DMA-BUF render formats");
+                qCInfo(lcWlRenderHelper) << s_rendererBackendInfo.reason;
+                continue;
+            }
+        }
+        // A software renderer needs no DMA-BUF import path.
+        if (api != QSGRendererInterface::Software && (!formats || !formats->len)) {
+            s_rendererBackendInfo.reason = QStringLiteral("%1 exposes no DMA-BUF texture formats")
+                                               .arg(GraphicsApiName(api));
+            qCInfo(lcWlRenderHelper) << s_rendererBackendInfo.reason;
+            continue;
+        }
+
         if (formats && formats->len) {
             WUniquePointer<wlr_allocator> alloc(wlr_allocator_autocreate(testBackend, renderer.get()));
-
-            bool hasSupportedFormat = false;
-            for (size_t formatId = 0; formatId < formats->len; formatId++) {
-                auto *format = &formats->formats[formatId];
-
-                WUniquePointer<wlr_swapchain> swapchain(wlr_swapchain_create(alloc.get(), 1000, 800, format));
-                struct wlr_buffer *wbuffer = wlr_swapchain_acquire(swapchain.get());
-                if (!wbuffer) {
-                    continue;
-                } else {
-                    WBufferUnlockPtr buffer(wbuffer);
-                    WUniquePointer<wlr_texture> texture(wlr_texture_from_buffer(renderer.get(), buffer.get()));
-                    if (!texture)
-                        continue;
-                    hasSupportedFormat = true;
-                    break;
-                }
+            if (!alloc) {
+                s_rendererBackendInfo.reason = QStringLiteral("%1 has no usable buffer allocator")
+                                                   .arg(GraphicsApiName(api));
+                qCInfo(lcWlRenderHelper) << s_rendererBackendInfo.reason;
+                continue;
             }
 
-            if (!hasSupportedFormat) {
-                qCInfo(lcWlRenderHelper) << GraphicsApiName(api) << " api failed to convert any buffer to texture";
+            if (!canImportSwapchainBuffer(alloc.get(), renderer.get(), formats)) {
+                s_rendererBackendInfo.reason = QStringLiteral("%1 cannot import any DMA-BUF output format")
+                                                   .arg(GraphicsApiName(api));
+                qCInfo(lcWlRenderHelper) << s_rendererBackendInfo.reason;
+                continue;
+            }
+
+            if (outputFormats && !canImportSwapchainBuffer(alloc.get(), renderer.get(), outputFormats)) {
+                s_rendererBackendInfo.reason =
+                    QStringLiteral("Vulkan device cannot create any DMA-BUF render buffer");
+                qCInfo(lcWlRenderHelper) << s_rendererBackendInfo.reason;
                 continue;
             }
         }

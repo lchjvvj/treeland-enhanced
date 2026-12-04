@@ -10,6 +10,7 @@
 #include <QObject>
 #include <QQuickRenderTarget>
 #include <QSGRendererInterface>
+#include <QString>
 
 #include <functional>
 #include <memory>
@@ -52,6 +53,19 @@ public:
     static bool hasVulkanSupport();
     static bool isVulkanRenderer(wlr_renderer *renderer);
     static const wlr_drm_format_set *renderFormats(wlr_renderer *renderer);
+
+    // Result of setupRendererBackend(), reported once by the compositor after
+    // backend selection and before the real backend is created.
+    struct RendererBackendInfo {
+        QSGRendererInterface::GraphicsApi api = QSGRendererInterface::Unknown;
+        bool userSpecified = false;
+        QByteArray requestedBackend;
+        QString reason;
+        QString deviceName;
+        quint32 apiVersion = 0;
+        quint32 driverVersion = 0;
+    };
+    static const RendererBackendInfo &rendererBackendInfo();
 
     static wlr_buffer *toBuffer(wlr_renderer *renderer, QSGTexture *texture, QSGRendererInterface::GraphicsApi api);
 

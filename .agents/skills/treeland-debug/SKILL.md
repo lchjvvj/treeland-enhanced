@@ -47,7 +47,7 @@ WLR_BACKENDS=wayland ./build/src/treeland.sh
 WLR_BACKENDS=x11 ./build/src/treeland.sh
 ```
 
-`treeland.sh` 包装 `treeland`：先以 `--try-exec` 探测，输出里出现 `failed to create dri2 screen` 时就以 `WLR_RENDERER=pixman` 软件渲染重跑（与 service 行为一致）。
+仅当 `WLR_RENDERER`、`QSG_RHI_BACKEND` 和 `QT_QUICK_BACKEND` 都为空时，`treeland.sh` 才运行 `--try-exec` 子进程。子进程失败且输出含 `failed to create dri2 screen` 时，脚本为正式进程设置 `WLR_RENDERER=pixman`。常规的 Vulkan → GLES2 → Pixman 自动选择由合成器执行；NVIDIA 设备（无论闭源驱动还是 Nouveau/NVK）报告的 Vulkan API 低于 1.3 时跳过自动 Vulkan，显式设置仍可用。查看正式进程的 `renderer backend:` 行，确认实际后端、选择原因和 Qt Quick 使用的 API。
 
 - **debug source**：Release 构建默认关闭（会话级运行时不默认暴露窗口内容与输入注入），先 `treeland-debug debug on` 打开；**Debug 构建始终开启、不看开关**，直接跑 `treeland-debug` 即可。
 - **不需要 `sudo -u dde`**：以**当前用户**运行 `treeland-debug`，与实例处于同一会话；dev socket 仅当前 UID 可访问。

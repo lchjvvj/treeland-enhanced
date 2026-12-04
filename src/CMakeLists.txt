@@ -547,6 +547,7 @@ target_link_libraries(${BIN_NAME} PRIVATE
     libtreeland
     Qt6::GuiPrivate
     Qt6::QuickControls2
+    PkgConfig::Systemd
 )
 
 install(TARGETS ${BIN_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
