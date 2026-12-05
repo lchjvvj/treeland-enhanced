@@ -544,7 +544,7 @@ void WCursor::setSeat(WSeat *seat)
 
         connect(d->seat, &WSeat::requestCursorShape, this, &WCursor::requestedCursorShapeChanged);
         connect(d->seat, &WSeat::requestCursorSurface, this, &WCursor::requestedCursorSurfaceChanged);
-        connect(d->seat, &WSeat::requestDrag, this, &WCursor::requestedDragSurfaceChanged);
+        connect(d->seat, &WSeat::dragSurfaceChanged, this, &WCursor::requestedDragSurfaceChanged);
     }
 
     Q_EMIT seatChanged();

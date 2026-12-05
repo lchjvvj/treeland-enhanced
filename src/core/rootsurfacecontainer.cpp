@@ -99,6 +99,10 @@ void RootSurfaceContainer::init(WServer *server)
         static_cast<std::underlying_type_t<WOutputLayout::Layer>>(WOutputLayout::Layer::Cursor)
         - 1);
     m_dragSurfaceItem->setFlags(WSurfaceItem::DontCacheLastBuffer);
+    // There is no drag icon outside an active drag.  Keeping the item hidden
+    // until a drag surface is attached also gives Qt Quick a visibility change
+    // to damage the area when the icon goes away.
+    m_dragSurfaceItem->setVisible(false);
 
     QObject::connect(m_cursor, &WCursor::positionChanged, this, [this] {
         if (m_dragSurfaceItem->surface())
@@ -107,7 +111,12 @@ void RootSurfaceContainer::init(WServer *server)
     });
 
     QObject::connect(m_cursor, &WCursor::requestedDragSurfaceChanged, this, [this] {
-        m_dragSurfaceItem->setSurface(m_cursor->requestedDragSurface());
+        auto *surface = m_cursor->requestedDragSurface();
+        // Show the item before attaching the surface so the first commit can
+        // size it, and hide it before detaching so the vacated area is damaged
+        // even if the source kept its icon wl_surface alive.
+        m_dragSurfaceItem->setVisible(surface != nullptr);
+        m_dragSurfaceItem->setSurface(surface);
     });
 
     setupSeatManagement();

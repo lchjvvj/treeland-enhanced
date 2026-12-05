@@ -523,6 +523,46 @@ static int send_pointer_button(uint32_t button, int pressed)
     return invoke_on_server_thread(data_device_pointer_button, &req);
 }
 
+static int test_nested_popup_focus(struct wl_display *display, struct xdg_toplevel_client *window,
+                                   struct wl_seat *seat, struct xdg_surface *parent,
+                                   struct xdg_positioner *positioner,
+                                   struct popup_drag_input_state *input)
+{
+    struct wl_surface *original = input->keyboard_surface;
+    struct wl_surface *surface = wl_compositor_create_surface(window->compositor);
+    struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(window->wm_base, surface);
+    struct xdg_popup *popup = xdg_surface_get_popup(xdg, parent, positioner);
+    struct wl_buffer *buffer = create_popup_buffer(window->shm, 120, 120);
+    const unsigned configured = input->popup_configured;
+    int mapped = 0;
+
+    xdg_surface_add_listener(xdg, &popup_xdg_surface_listener, input);
+    xdg_popup_add_listener(popup, &popup_listener, input);
+    xdg_popup_grab(popup, seat, input->last_press_serial);
+    wl_surface_commit(surface);
+    if (buffer && wl_display_roundtrip(display) >= 0 && input->popup_configured > configured) {
+        xdg_surface_ack_configure(xdg, input->popup_configure_serial);
+        wl_surface_attach(surface, buffer, 0, 0);
+        wl_surface_damage(surface, 0, 0, 120, 120);
+        wl_surface_commit(surface);
+        mapped = wl_display_roundtrip(display) >= 0 && input->keyboard_surface == surface;
+    }
+    xdg_popup_destroy(popup);
+    xdg_surface_destroy(xdg);
+    wl_surface_destroy(surface);
+    if (buffer)
+        wl_buffer_destroy(buffer);
+    if (wl_display_roundtrip(display) < 0 || wl_display_roundtrip(display) < 0
+        || !mapped || input->popup_done_count || input->keyboard_surface != original) {
+        TEST_ERROR("popup-drag: nested popup focus (mapped=%d, done=%u, parent=%d, main=%d)\n",
+                   mapped, input->popup_done_count, input->keyboard_surface == original,
+                   input->keyboard_surface == input->main_surface);
+        return 0;
+    }
+    fprintf(stderr, "PASS: destroying nested popup restores grabbed parent keyboard focus\n");
+    return 1;
+}
+
 static int test_drag_inside_grabbed_popup(struct client_connection *target,
                                           struct client_seat *target_seat,
                                           struct xdg_toplevel_client *main_window,
@@ -659,6 +699,23 @@ static int test_drag_inside_grabbed_popup(struct client_connection *target,
         goto out;
     }
 
+    // During a pointer drag wl_pointer has no focus. Moving onto the
+    // background must still revoke the previous wl_data_device target.
+    const unsigned leaves = target_state->dnd_leave_count;
+    if (!warp_pointer(geo.outside_x, geo.outside_y)
+        || wl_display_roundtrip(target->display) < 0
+        || target_state->dnd_leave_count != leaves + 1
+        || target_state->dnd_enter_surface) {
+        TEST_ERROR("popup-drag: drag retained its last target over the background\n");
+        goto out;
+    }
+    if (!warp_pointer(geo.popup_drag_x, geo.popup_drag_y)
+        || wl_display_roundtrip(target->display) < 0
+        || target_state->dnd_enter_surface != popup_surface) {
+        TEST_ERROR("popup-drag: drag did not re-enter popup from the background\n");
+        goto out;
+    }
+
     // Release left button while still inside the popup. Two roundtrips allow
     // the compositor's queued pointer re-enter on drag destroy to flush.
     const unsigned ptr_frames_before_release = input.pointer_frame_count;
@@ -743,6 +800,12 @@ static int test_drag_inside_grabbed_popup(struct client_connection *target,
         goto out;
     }
     fprintf(stderr, "PASS: source-cancelled drag inside popup keeps focus and re-enters pointer\n");
+
+    if (!send_pointer_button(BTN_LEFT, 1) || !send_pointer_button(BTN_LEFT, 0)
+        || wl_display_roundtrip(target->display) < 0
+        || !test_nested_popup_focus(target->display, main_window, target_seat->seat, popup_xdg_surface,
+                                    positioner, &input))
+        goto out;
 
     // Clicking empty background outside the popup after the drag must still
     // dismiss it and restore keyboard focus to main_window (before the

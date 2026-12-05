@@ -472,42 +472,6 @@ void SeatSurfaceManager::setMetaKeyPressed(bool pressed)
     m_metaKeyPressed = pressed;
 }
 
-void SeatSurfaceManager::surfaceDestroyed(SurfaceWrapper *surface)
-{
-    if (m_moveResizeState.surface == surface) {
-        endMoveResize(/*alignLayerPosition=*/false, MoveResizeEnd::Discard);
-    }
-
-    if (m_activatedSurface == surface) {
-        setActivatedSurface(nullptr, Qt::OtherFocusReason);
-    }
-
-    if (m_keyboardFocusSurface == surface) {
-        setKeyboardFocusSurface(nullptr);
-    }
-}
-
-void SeatSurfaceManager::givePopupFocus(SurfaceWrapper *popupWrapper)
-{
-    if (!m_hasPopupGrab)
-        return;
-
-    Q_ASSERT(popupWrapper);
-    auto *popupSurface = qobject_cast<WXdgPopupSurface *>(popupWrapper->shellSurface());
-    if (!popupSurface)
-        return;
-
-    // Only give focus to popups that belong to our seat's active popup grab.
-    auto *wlrPopup = popupSurface->handle();
-    if (!wlrPopup || wlrPopup->seat != m_seat->handle())
-        return;
-
-    // Move keyboard focus to the popup surface directly.
-    setKeyboardFocusSurface(popupWrapper, Qt::ActiveWindowFocusReason);
-
-    qCDebug(lcTlPopupFocus) << "Moved keyboard focus to popup surface:" << popupWrapper;
-}
-
 static wlr_xdg_popup_grab *findXdgPopupGrab(wlr_seat *seatHandle)
 {
     auto *server = WaylandServer::instance();
@@ -525,6 +489,58 @@ static wlr_xdg_popup_grab *findXdgPopupGrab(wlr_seat *seatHandle)
             return popupGrab;
     }
     return nullptr;
+}
+
+static WXdgPopupSurface *topGrabbedPopup(wlr_seat *seat)
+{
+    auto *grab = findXdgPopupGrab(seat);
+    if (!grab || seat->keyboard_state.grab != &grab->keyboard_grab
+        || wl_list_empty(&grab->popups))
+        return nullptr;
+
+    auto *top = W_CONTAINER_OF(grab->popups.next, wlr_xdg_popup, grab_link);
+    return WXdgPopupSurface::fromHandle(top);
+}
+
+void SeatSurfaceManager::surfaceDestroyed(SurfaceWrapper *surface)
+{
+    if (m_moveResizeState.surface == surface) {
+        endMoveResize(/*alignLayerPosition=*/false, MoveResizeEnd::Discard);
+    }
+
+    if (m_activatedSurface == surface) {
+        setActivatedSurface(nullptr, Qt::OtherFocusReason);
+    }
+
+    if (m_keyboardFocusSurface != surface)
+        return;
+
+    // wlroots unlinks a nested popup before destroy. Its parent keeps
+    // the same grab, so there is no grab-end event to restore focus.
+    SurfaceWrapper *restore = nullptr;
+    if (m_hasPopupGrab && surface->type() == SurfaceWrapper::Type::XdgPopup) {
+        if (auto *popup = topGrabbedPopup(m_seat->handle()))
+            restore = m_rootContainer->getSurface(popup);
+        if (restore && (restore == surface || !restore->hasFocusCapability()))
+            restore = nullptr;
+    }
+    setKeyboardFocusSurface(restore, Qt::ActiveWindowFocusReason);
+}
+
+void SeatSurfaceManager::givePopupFocus(SurfaceWrapper *popupWrapper)
+{
+    if (!m_hasPopupGrab)
+        return;
+
+    Q_ASSERT(popupWrapper);
+    auto *popupSurface = qobject_cast<WXdgPopupSurface *>(popupWrapper->shellSurface());
+    if (!popupSurface || topGrabbedPopup(m_seat->handle()) != popupSurface)
+        return;
+
+    // Move keyboard focus to the popup surface directly.
+    setKeyboardFocusSurface(popupWrapper, Qt::ActiveWindowFocusReason);
+
+    qCDebug(lcTlPopupFocus) << "Moved keyboard focus to popup surface:" << popupWrapper;
 }
 
 void SeatSurfaceManager::dismissPopups()

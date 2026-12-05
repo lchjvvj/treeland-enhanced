@@ -15,7 +15,9 @@
 | return to client gets valid offer | 焦点返回后，新 offer 可以正常读取 |
 | replacement invalidates old offer / replacement payload | 旧 source 收到 cancelled，旧 offer 返回 EOF，新 offer 读到替换内容 |
 | source destruction invalidates old offer | 销毁 source 后旧 offer 返回 EOF，目标收到 NULL selection |
-| drag release inside grabbed popup | 抓取焦点的 `xdg_popup` 内发起 `wl_data_device.start_drag` 并在 popup 内释放左键：drag 结束（`cancelled`），popup 保持键盘焦点（无 `wl_keyboard.leave` / 无 `popup_done`）且立即重获 `wl_pointer.enter`；原地再次点击直接命中 popup；随后点击 popup 外部仍能正常触发 `popup_done` 并将键盘焦点恢复到原 toplevel |
+| drag release inside grabbed popup | 抓取焦点的 `xdg_popup` 内发起 `wl_data_device.start_drag` 并在 popup 内释放左键：drag 结束（`cancelled`），popup 保持键盘焦点（无 `wl_keyboard.leave` / 无 `popup_done`）且立即重获 `wl_pointer.enter`；原地再次点击直接命中 popup |
+| drag leave and re-enter | 拖动经过空白背景时，原目标收到一次 `wl_data_device.leave`；拖回菜单时重新收到 `enter`，随后释放仍保留菜单焦点 |
+| nested popup focus | 取消拖放后，在父菜单内点击并用按键序列号抓取子菜单。确认子菜单收到键盘焦点，销毁它后父菜单重新收到 `wl_keyboard.enter`，没有 `popup_done`；点击外部再恢复到原 toplevel |
 
 同步采用服务端线程回调、Wayland roundtrip 和 source send 完成，不用固定延时。
 客户端特意保留旧 proxy 以检查服务端失效语义，在测试结束时统一销毁。
