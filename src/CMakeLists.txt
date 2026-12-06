@@ -331,6 +331,7 @@ qt_add_qml_module(libtreeland
         core/qml/MirrorOutput.qml
         core/qml/TitleBar.qml
         core/qml/Decoration.qml
+        core/qml/SurfaceResizeArea.qml
         core/qml/FrameClip.qml
         core/qml/WindowMenu.qml
         core/qml/TaskBar.qml

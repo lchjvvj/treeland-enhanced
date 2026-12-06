@@ -38,6 +38,7 @@ public:
                                 const QVariantMap &properties = QVariantMap());
     QQuickItem *createTitleBar(SurfaceWrapper *surface, QQuickItem *parent);
     QQuickItem *createDecoration(SurfaceWrapper *surface, QQuickItem *parent);
+    QQuickItem *createSurfaceResizeArea(SurfaceWrapper *surface, QQuickItem *parent);
     QObject *createWindowMenu(QObject *parent);
     QQuickItem *createBorder(SurfaceWrapper *surface, QQuickItem *parent);
     QQuickItem *createTaskBar(Output *output, QQuickItem *parent);
@@ -88,6 +89,7 @@ private:
     QObject *const dtkInWindowBlurFileSelector;
     QQmlComponent titleBarComponent;
     QQmlComponent decorationComponent;
+    QQmlComponent surfaceResizeAreaComponent;
     QQmlComponent windowMenuComponent;
     QQmlComponent borderComponent;
     QQmlComponent taskBarComponent;

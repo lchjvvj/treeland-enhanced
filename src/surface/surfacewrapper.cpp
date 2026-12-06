@@ -426,6 +426,16 @@ void SurfaceWrapper::setup()
     // Initialize focus policy even if focus capability state never toggles later.
     m_surfaceItem->setFocusPolicy(hasFocusCapability() ? Qt::StrongFocus : Qt::NoFocus);
 
+    if (!m_isProxy && m_type == Type::XdgToplevel) {
+        // CSD windows have no Decoration.qml, so they have no compositor-side
+        // resize band.  Keep one above the client surface; its containment
+        // mask excludes the content rect, so only the decoration shadow
+        // starts an interactive resize.  SSD windows hide it and keep the
+        // band in Decoration.qml.
+        m_resizeArea = m_engine->createSurfaceResizeArea(this, this);
+        m_resizeArea->setZ(1.0);
+    }
+
     if (!m_isProxy) {
         QObject::connect(m_shellSurface, &WToplevelSurface::requestMinimize, this, [this]() {
             minimize();

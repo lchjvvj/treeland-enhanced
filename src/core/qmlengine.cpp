@@ -40,6 +40,7 @@ QmlEngine::QmlEngine(QObject *parent)
     , dtkInWindowBlurFileSelector(installQmlFileSelector(this))
     , titleBarComponent(this, "Treeland", "TitleBar")
     , decorationComponent(this, "Treeland", "Decoration")
+    , surfaceResizeAreaComponent(this, "Treeland", "SurfaceResizeArea")
     , windowMenuComponent(this, "Treeland", "WindowMenu")
     , taskBarComponent(this, "Treeland", "TaskBar")
     , surfaceContent(this, "Treeland", "SurfaceContent")
@@ -102,6 +103,13 @@ QQuickItem *QmlEngine::createTitleBar(SurfaceWrapper *surface, QQuickItem *paren
 QQuickItem *QmlEngine::createDecoration(SurfaceWrapper *surface, QQuickItem *parent)
 {
     return createComponent(decorationComponent,
+                           parent,
+                           { { "surface", QVariant::fromValue(surface) } });
+}
+
+QQuickItem *QmlEngine::createSurfaceResizeArea(SurfaceWrapper *surface, QQuickItem *parent)
+{
+    return createComponent(surfaceResizeAreaComponent,
                            parent,
                            { { "surface", QVariant::fromValue(surface) } });
 }

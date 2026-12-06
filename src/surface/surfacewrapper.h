@@ -771,6 +771,11 @@ private:
     bool m_effectMaskInitialized = false;
     QPointer<QQuickItem> m_titleBar;
     QPointer<QQuickItem> m_decoration;
+    // Resize-only band for client-side decorated toplevels (no compositor
+    // decoration item exists there). It must sit above the client surface so
+    // the decoration shadow can start an interactive resize even when the
+    // client does not report an edge hit-test.
+    QPointer<QQuickItem> m_resizeArea;
     QPointer<QQuickItem> m_geometryAnimation;
     QPointer<QQuickItem> m_coverContent;
     QPointer<QQuickItem> m_prelaunchSplash; // Pre-launch splash item
