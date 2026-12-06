@@ -137,10 +137,11 @@ QPointF underCursor(const QPointF &cursorPos,
 // result itself: keeping every placement entry point on this header is what
 // makes the geometry rules reviewable in one place.
 //
-// Named cascaded() rather than kwin's smart(): treeland always cascades from a
-// sibling of the same app and centers when there is none, while kwin's
-// placeSmart() is an overlap-minimizing search over every window in stacking
-// order.
+// Named cascaded() rather than kwin's smart(): this is an explicit sibling
+// cascade, while kwin's placeSmart() is an overlap-minimizing search over every
+// window in stacking order. The default Treeland policy centers every
+// automatic toplevel and does not call this; keep the helper for a future
+// opt-in smart-placement policy.
 QPointF cascaded(CascadeSequencer &state,
                  const QRectF &validArea,
                  const QSizeF &windowSize,

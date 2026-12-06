@@ -14,7 +14,6 @@
 #include <QMargins>
 #include <QObject>
 #include <QQmlComponent>
-#include <QSet>
 #include <QString>
 
 #include <optional>
@@ -223,7 +222,6 @@ private:
     // configure, so placementSize() keeps reporting the pre-clamp size until the
     // client commits.
     void placeCentered(SurfaceWrapper *surface, const QSizeF &windowSize);
-    void placeSmartCascaded(SurfaceWrapper *surface, const QSizeF &windowSize);
     // Move surface to pos and clamp its titlebar into this output's
     // validGeometry. Single-output placement/arrange only; multi-output drag
     // release must use Placement::recoverVisibility().
@@ -275,8 +273,6 @@ private:
     QSize m_arrangedModePixels;
     WOutput::Transform m_arrangedTransform = WOutput::Transform::Normal;
     QRectF m_arrangedItemGeometry;
-    // Surfaces that already got their initial placement on this output.
-    QSet<SurfaceWrapper *> m_initialPlacementDone;
 
     std::unique_ptr<Backlight> m_backlight = nullptr;
     OutputConfig *m_config;

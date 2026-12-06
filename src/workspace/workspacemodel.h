@@ -52,9 +52,8 @@ public:
 
     // Most recently active, currently-visible (non-minimized) window with
     // the given appId, excluding `exclude`. Returns nullptr when no such
-    // sibling exists -- used to decide whether a new window should cascade
-    // from a sibling of its own app, or simply be centered (no sibling to
-    // offset from, i.e. a standalone launch).
+    // sibling exists. Retained for an explicit future smart-placement policy;
+    // the default initial placement centers every automatic toplevel.
     SurfaceWrapper *latestActiveSurfaceOfApp(const QString &appId,
                                              SurfaceWrapper *exclude = nullptr) const;
     void pushActivedSurface(SurfaceWrapper *surface);
@@ -64,9 +63,9 @@ public:
     int activeHistoryIndex(SurfaceWrapper *surface) const;
     bool laterActiveThan(SurfaceWrapper *a, SurfaceWrapper *b);
 
-    // The automatic-placement cascade sequence for this workspace. Callers
-    // (Output::placeSmartCascaded) read/advance it via Placement::cascaded();
-    // it resets naturally when this WorkspaceModel is destroyed.
+    // Cascade state retained for an explicit future smart-placement policy;
+    // the default policy does not read or advance it. It resets naturally when
+    // this WorkspaceModel is destroyed.
     Placement::CascadeSequencer &cascadeSequencer();
 
 Q_SIGNALS:

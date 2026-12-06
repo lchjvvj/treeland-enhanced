@@ -40,6 +40,8 @@
 #include <QScopedValueRollback>
 #include <QVariant>
 
+#include <cmath>
+
 #define OPEN_ANIMATION 1
 #define CLOSE_ANIMATION 2
 #define ALWAYSONTOPLAYER 1
@@ -598,15 +600,11 @@ void SurfaceWrapper::setup()
             xwaylandSurfaceItem->moveTo(position(), !m_applyingXwaylandImplicitPosition);
         });
 
-        auto requestPos = xwaylandSurface->requestConfigureGeometry().topLeft();
-        // requestConfigureGeometry() fills every component the client did not
-        // request from the window's current geometry, so a null top-left is
-        // ambiguous: it is either "no position request" or "the client asked
-        // for (0, 0)". Only the configure flags can tell the two apart, and
-        // (0, 0) is a legal fixed position, so test the flags first. Keep the
-        // non-null check as a fallback: setup() usually runs before the first
-        // ConfigureRequest, when the flags are still empty and the window's own
-        // position is all there is to go on.
+        // A non-zero X11 creation coordinate is not a position request: most
+        // toolkits create windows at a default geometry before the WM sees
+        // them.  Only an explicit ConfigureRequest or the ICCCM position hints
+        // mean the client wants to control the position; otherwise the surface
+        // must stay automatic and be centered by Output.
         const auto configureFlags = xwaylandSurface->requestConfigureFlags();
         // An override-redirect surface is positioned by its client by protocol and
         // never sends a ConfigureRequest: its own geometry is the only source of
@@ -617,9 +615,8 @@ void SurfaceWrapper::setup()
         // the middle of the screen.
         const bool hasRequestedPosition = xwaylandSurface->isBypassManager()
             || configureFlags.testAnyFlags(WXWaylandSurface::XCB_CONFIG_WINDOW_POSITION)
-            || !requestPos.isNull();
+            || xwaylandSurface->hasPositionHint();
         if (hasRequestedPosition) {
-            // NOTE: need a better check whether set positionAutomatic, WindowTypes?
             // Route through setClientRequstPos() instead of placing the surface
             // directly here: that direct placement bypassed
             // Output::arrangeNonLayerSurface's InitialPlacement handling entirely
@@ -1067,6 +1064,58 @@ QSizeF SurfaceWrapper::placementSize() const
 
     return m_normalGeometry.size();
 }
+
+#ifndef DISABLE_XWAYLAND
+bool SurfaceWrapper::isInitialPlacementSizeReady() const
+{
+    if (m_type != Type::XWayland || !m_surfaceItem)
+        return true;
+
+    const auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
+    if (!xwaylandSurface)
+        return true;
+
+    const QSize minimum = xwaylandSurface->minSize();
+    const bool hasMinWidth = minimum.width() > 0;
+    const bool hasMinHeight = minimum.height() > 0;
+    if (!hasMinWidth && !hasMinHeight)
+        return true;
+
+    // X11 size hints are in physical pixels; placementSize() is logical.
+    const qreal ratio = m_surfaceItem->surfaceSizeRatio();
+    if (!std::isfinite(ratio) || ratio <= 0.0)
+        return true;
+
+    const QSizeF logicalMinimum(minimum.width() / ratio, minimum.height() / ratio);
+    const QSizeF size = placementSize();
+    // Allow half a logical pixel for the rounding performed when converting a
+    // physical X11 size into the scene.  A missing dimension is unconstrained.
+    return (!hasMinWidth || size.width() + 0.5 >= logicalMinimum.width())
+        && (!hasMinHeight || size.height() + 0.5 >= logicalMinimum.height());
+}
+#endif
+
+bool SurfaceWrapper::initialPlacementDone() const
+{
+    return m_initialPlacementDone;
+}
+
+void SurfaceWrapper::setInitialPlacementDone(bool done)
+{
+    m_initialPlacementDone = done;
+}
+
+#ifndef DISABLE_XWAYLAND
+qreal SurfaceWrapper::initialPlacementTitlebarHeight() const
+{
+    return m_initialPlacementTitlebarHeight;
+}
+
+void SurfaceWrapper::setInitialPlacementTitlebarHeight(qreal height)
+{
+    m_initialPlacementTitlebarHeight = height;
+}
+#endif
 
 QPointF SurfaceWrapper::mapFromSurface(const QPointF &surfacePoint) const
 {

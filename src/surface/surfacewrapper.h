@@ -286,6 +286,27 @@ public:
     // already committed 700x500) while the surface item still reports the real
     // size. Prefer the item's implicit size and fall back to normalGeometry().
     QSizeF placementSize() const;
+#ifndef DISABLE_XWAYLAND
+    // X11 clients may commit a tiny placeholder window before their real size.
+    // A size below the client's own minimum size cannot be the final size, so
+    // initial placement must not be consumed for it.
+    bool isInitialPlacementSizeReady() const;
+#endif
+    // Whether this wrapper already consumed its one automatic initial
+    // placement. This is per wrapper, not per Output: removing and re-adding a
+    // surface while moving it between outputs, workspaces, or restore states
+    // must not be mistaken for a new window. It starts false for a new
+    // wrapper and is never reset by the window lifecycle.
+    bool initialPlacementDone() const;
+    void setInitialPlacementDone(bool done);
+#ifndef DISABLE_XWAYLAND
+    // Titlebar height seen when the automatic initial placement ran. XWayland
+    // decorations can arrive after the first map, so a zero here followed by a
+    // non-zero titlebar earns exactly one recenter; later decoration changes
+    // only clamp.
+    qreal initialPlacementTitlebarHeight() const;
+    void setInitialPlacementTitlebarHeight(qreal height);
+#endif
     void moveNormalGeometryInOutput(const QPointF &position);
     // Migrate the remembered restore rect after the work area it was expressed
     // in moved: output hotplug, or a mode/transform change of its own output. A
@@ -850,6 +871,10 @@ private:
     std::optional<QPoint> m_autoPlaceCursorOffset;
     std::optional<QPointF> m_clientRequstPos;
 
+    bool m_initialPlacementDone{ false };
+#ifndef DISABLE_XWAYLAND
+    qreal m_initialPlacementTitlebarHeight{ 0.0 };
+#endif
     bool m_socketEnabled{ false };
     bool m_renderingEnabled{ false };
     bool m_sessionVisibilityChanging{ false };

@@ -16,7 +16,6 @@
 #include "surface/surfacewrapper.h"
 #include "treelandconfig.hpp"
 #include "treelanduserconfig.hpp"
-#include "workspace/workspace.h"
 #include "wallpapermanager.h"
 
 #include <wcursor.h>
@@ -32,6 +31,9 @@
 #include <wsurfaceitem.h>
 #include <wxdgpopupsurface.h>
 #include <wxdgpopupsurfaceitem.h>
+#ifndef DISABLE_XWAYLAND
+#include <wxwaylandsurfaceitem.h>
+#endif
 
 #include <QQmlEngine>
 
@@ -347,52 +349,6 @@ void Output::placeCentered(SurfaceWrapper *surface, const QSizeF &windowSize)
     const auto validGeo = validGeometryForSurface(surface);
     const QPointF pos = Placement::centered(validGeo, windowSize);
     moveSurfaceWithTitlebarClamp(surface, pos, windowSize);
-}
-
-void Output::placeSmartCascaded(SurfaceWrapper *surface, const QSizeF &windowSize)
-{
-    auto *workspace = surface->desktop() ? surface->desktop()->workspace()
-                                         : WaylandServer::instance()->workspace();
-    auto wpModel = workspace->modelFromId(surface->workspaceId());
-    Q_ASSERT(wpModel);
-
-    const auto validGeo = validGeometryForSurface(surface);
-
-    // Only cascade when another currently-visible window of the *same app*
-    // exists. Previously this anchored on wpModel->latestActiveSurface(),
-    // which could be any app anywhere in the workspace's activation
-    // history -- a standalone launch (first window of its app, or every
-    // sibling of it minimized) would then cascade off an unrelated
-    // window's position. With no same-app sibling to offset from, center
-    // instead.
-    auto anchor = wpModel->latestActiveSurfaceOfApp(surface->appId(), surface);
-    if (!anchor) {
-        placeCentered(surface, windowSize);
-        return;
-    }
-
-    // The activation history is workspace-wide, so the sibling can live on
-    // another output. Cascading from a geometry that does not overlap this
-    // output's area only produces a slot hugging this area's edge (the
-    // vertical advance would also come from the other screen), so treat that
-    // like a standalone launch as well.
-    const QRectF anchorGeo = anchor->normalGeometry();
-    if (!validGeo.intersects(anchorGeo)) {
-        placeCentered(surface, windowSize);
-        return;
-    }
-
-    const QRectF titleBarGeometry = anchor->titlebarGeometry();
-    const qreal offset = titleBarGeometry.isNull()
-        ? WaylandServer::instance()->config()->windowTitlebarHeight()
-        : titleBarGeometry.height();
-
-    const QPointF newPos = Placement::cascaded(wpModel->cascadeSequencer(),
-                                               validGeo,
-                                               windowSize,
-                                               anchorGeo,
-                                               offset);
-    moveSurfaceWithTitlebarClamp(surface, newPos, windowSize);
 }
 
 double Output::calcPreferredScale(double widthPx, double heightPx, double widthMm, double heightMm)
@@ -739,7 +695,6 @@ void Output::addSurface(SurfaceWrapper *surface)
 void Output::removeSurface(SurfaceWrapper *surface)
 {
     clearPopupCache(surface);
-    m_initialPlacementDone.remove(surface);
     Q_ASSERT(hasSurface(surface));
     SurfaceListModel::removeSurface(surface);
     if (auto *desktop = surface->desktop())
@@ -839,11 +794,49 @@ void Output::layoutSurface(SurfaceWrapper *surface, ArrangeReason reason)
     // Later container-ready or size changes only clamp the position -- they are
     // not initial placements, and re-running the placement makes a resizing
     // window (e.g. an animated dialog) jump on every frame.
+    //
+    // The flag lives on the wrapper, not on this Output: moving a window to
+    // another output or removing/re-adding it to a container does not make it
+    // a new window and must preserve its restore position.
     if (!surface->hasInitializeContainer())
         return;
-    if (!m_initialPlacementDone.contains(surface) && !surface->normalGeometry().isEmpty()) {
-        m_initialPlacementDone.insert(surface);
+    if (!surface->initialPlacementDone() && !surface->normalGeometry().isEmpty()) {
+        // Leave the one-shot marker unset until the wrapper has a surface item.
+        bool ready = surface->surfaceItem() != nullptr;
+#ifndef DISABLE_XWAYLAND
+        // Recenter an automatic X11 placeholder until its size can be final.
+        // Explicit positions are independent of the size.
+        if (ready && surface->type() == SurfaceWrapper::Type::XWayland) {
+            ready = !surface->positionAutomatic() || surface->isInitialPlacementSizeReady();
+            if (ready)
+                surface->setInitialPlacementTitlebarHeight(surface->titlebarGeometry().height());
+        }
+#endif
+        if (ready)
+            surface->setInitialPlacementDone(true);
         reason = ArrangeReason::InitialPlacement;
+#ifndef DISABLE_XWAYLAND
+    } else if (surface->initialPlacementDone()
+               && surface->type() == SurfaceWrapper::Type::XWayland
+               && qFuzzyIsNull(surface->initialPlacementTitlebarHeight())
+               && surface->titlebarGeometry().height() > 0.0) {
+        // XWayland decorations can arrive after the first map, so the first
+        // placement used the undecorated client size. The titlebar is part of
+        // the frame that has to be centered; recenter exactly once when it
+        // appears, then treat all later resizes as ordinary surface changes.
+        //
+        // For a client-positioned X11 window, WXWaylandSurfaceItem subtracts
+        // its top padding from the raw X11 position once the padding exists.
+        // Re-apply that corrected position now: Qt/Gtk X11 clients position the
+        // client area, so keeping the old undecorated position would push the
+        // content down by the titlebar height after the frame appears.
+        if (!surface->isXWaylandBypassManager() && !surface->positionAutomatic()) {
+            if (auto *item = qobject_cast<WXWaylandSurfaceItem *>(surface->surfaceItem()))
+                surface->setClientRequstPos(item->implicitPosition());
+        }
+        surface->setInitialPlacementTitlebarHeight(surface->titlebarGeometry().height());
+        reason = ArrangeReason::InitialPlacement;
+#endif
     } else {
         // Still hand an empty geometry to arrangeNonLayerSurface(): a window may
         // request maximize/fullscreen before its first commit, and its state
@@ -1005,23 +998,41 @@ void Output::arrangeNonLayerSurface(SurfaceWrapper *surface,
                 arrangePopupSurface(surface);
                 return;
             }
-            QPointF dPos{ (parentSurfaceWrapper->width() - surface->width()) / 2,
-                          (parentSurfaceWrapper->height() - surface->height()) / 2 };
-            QPointF topLeft;
-            topLeft.setX(parentSurfaceWrapper->x() + dPos.x());
-            topLeft.setY(parentSurfaceWrapper->y() + dPos.y());
-            if (parentSurfaceWrapper->ownsOutput() != this) {
-                // Parent is on a different output: follow it without clamping
-                // to this output's validGeo. The rect is expressed in that output's
-                // work area from now on, so this one must not record it as its own:
-                // a later change of this output would map it from an area it never
-                // was expressed in.
+            // The child can still report the titlebar-only geometry at its
+            // first arrange, while the surface item already knows the final
+            // client size. Center the size the configure is going to produce,
+            // not surface->width()/height().
+            QSizeF dialogSize = surface->placementSize();
+            if (dialogSize.isEmpty())
+                dialogSize = normalGeo.size();
+
+            const QRectF parentRect(parentSurfaceWrapper->x(),
+                                    parentSurfaceWrapper->y(),
+                                    parentSurfaceWrapper->width(),
+                                    parentSurfaceWrapper->height());
+            const QPointF centered(parentRect.center().x() - dialogSize.width() / 2.0,
+                                   parentRect.center().y() - dialogSize.height() / 2.0);
+
+            // A transient window belongs to the parent's output, not to this
+            // output's work area. Clamping to the wrong area would move it away
+            // from its parent when the parent is on another screen.
+            Output *targetOutput = parentSurfaceWrapper->ownsOutput();
+            if (!targetOutput)
+                targetOutput = this;
+            const QRectF targetArea = targetOutput->validGeometryForSurface(surface);
+            const QPointF topLeft =
+                Placement::boundedTopLeft(centered, dialogSize, targetArea);
+            if (targetOutput != this) {
+                // The rect is expressed in that output's work area from now on,
+                // so this one must not record it as its own: a later change of
+                // this output would map it from an area it never was expressed
+                // in.
                 areaRecord.discard();
                 surface->moveNormalGeometryInOutput(topLeft);
             } else {
                 // Parent and child share this output: apply the titlebar clamp
                 // so near-edge dialogs remain accessible.
-                moveSurfaceWithTitlebarClamp(surface, topLeft);
+                moveSurfaceWithTitlebarClamp(surface, topLeft, dialogSize);
             }
         } else {
             if (reason != ArrangeReason::InitialPlacement) {
@@ -1035,7 +1046,7 @@ void Output::arrangeNonLayerSurface(SurfaceWrapper *surface,
                 // Only a normal window gets placed: a maximized, fullscreen or
                 // tiled one takes its visible geometry from setMaximizedGeometry()
                 // above and keeps its restore rect hidden. Placing it anyway would
-                // run moveNormalGeometryInOutput() (the tail of placeSmartCascaded())
+                // run moveNormalGeometryInOutput() (the tail of placeCentered())
                 // before that early-returns on the non-normal state, i.e. it would
                 // rewrite the restore rect -- and this pass runs again whenever a
                 // surface is added, including the re-add that
@@ -1045,11 +1056,9 @@ void Output::arrangeNonLayerSurface(SurfaceWrapper *surface,
                 // wrapper geometry still lags one commit behind the client (at the
                 // first placement normalGeometry() can be titlebar-high, e.g.
                 // 700x40 for a client that already committed 700x500). Sizing the
-                // placement from the stale geometry makes the cascade (and the
-                // centering) pretend the window is titlebar-high; the clamp that
-                // runs when the real geometry lands then pins the window to the
-                // bottom edge, which is how a cascade degenerates into a purely
-                // horizontal stagger.
+                // placement from the stale geometry would make the centering
+                // pretend the window is titlebar-high; the clamp that runs when
+                // the real geometry lands would then pin the window to an edge.
                 const QSizeF placementSize = surface->placementSize();
                 // Clamp each dimension on its own: a surface that only overflows
                 // vertically (e.g. a half-screen tiled terminal whose height still
@@ -1063,15 +1072,14 @@ void Output::arrangeNonLayerSurface(SurfaceWrapper *surface,
                 // into placement explicitly instead of relying on that async
                 // round-trip, otherwise this very first placement still centers
                 // the pre-clamp, oversized rect and part of it renders off-screen.
-                if (surface->type() == SurfaceWrapper::Type::XdgToplevel
-                    || surface->type() == SurfaceWrapper::Type::SplashScreen) {
-                    placeSmartCascaded(surface, clampedSize);
-                } else {
-                    placeCentered(surface, clampedSize);
-                }
-                // Both placements compute the position in validGeo, so the rect is
-                // expressed in the current area even when this is the pre-migration
-                // pass of a pending change.
+                // Any ordinary toplevel without an explicit position is
+                // centered. appId is not a placement hint: using it to cascade
+                // made second windows and parentless dialogs (including DDE's
+                // trash confirmation) depend on unrelated visible windows.
+                placeCentered(surface, clampedSize);
+                // placeCentered() computes the position in validGeo, so the rect
+                // is expressed in the current area even when this is the
+                // pre-migration pass of a pending change.
                 areaRecord.adopt();
             }
         }

@@ -8,7 +8,8 @@
 
 namespace Placement {
 
-// Cascade state for automatic window placement (see Output::placeSmartCascaded).
+// Cascade state retained for an explicit future smart-placement policy; the
+// default Treeland policy centers every automatic toplevel and does not read it.
 //
 // Pure data + algorithm: no dependency on SurfaceWrapper/Output, so this can
 // be unit tested in isolation. Owned as a private member of WorkspaceModel

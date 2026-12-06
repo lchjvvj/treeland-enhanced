@@ -145,8 +145,12 @@ bool WXWaylandSurfaceItem::setShellSurface(WToplevelSurface *surface)
                 Q_EMIT implicitPositionChanged();
             }
 
-            // send back a ConfigureNotify event with the computed geometry.
-            d->configureSurface(QRect(d->explicitSurfacePosition(),
+            // Send back a ConfigureNotify event with the computed geometry.
+            // Before the first compositor-side placement there is no item
+            // position yet; configurePosition() keeps the window at its current
+            // X11 position instead of treating surfacePosition's default (0,0)
+            // as a requested position.
+            d->configureSurface(QRect(d->configurePosition(),
                                       d->expectSurfaceSize()));
         });
         QObject::connect(xwaylandSurface(), &WXWaylandSurface::geometryChanged, this, updateGeometry);
@@ -233,7 +237,7 @@ void WXWaylandSurfaceItem::onSurfaceCommit()
         minSize = QSize(0, 0);
 
     QSize maxSize = xwaylandSurface()->maxSize();
-    if (maxSize.isValid())
+    if (!maxSize.isValid())
         maxSize = QSize(INT_MAX, INT_MAX);
 
     if (d->minimumSize != minSize) {
@@ -310,7 +314,7 @@ void WXWaylandSurfaceItem::itemChange(ItemChange change, const ItemChangeData &d
 void WXWaylandSurfaceItem::updatePosition()
 {
     Q_D(WXWaylandSurfaceItem);
-    d->configureSurface(QRect(d->explicitSurfacePosition(),
+    d->configureSurface(QRect(d->configurePosition(),
                               d->expectSurfaceSize()));
 }
 

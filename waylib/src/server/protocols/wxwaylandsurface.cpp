@@ -634,6 +634,20 @@ WXWaylandSurface::ConfigureFlags WXWaylandSurface::requestConfigureFlags() const
     return d->lastRequestConfigureFlags;
 }
 
+bool WXWaylandSurface::hasPositionHint() const
+{
+    W_DC(WXWaylandSurface);
+    const auto *hints = d->handle()->size_hints;
+    if (!hints)
+        return false;
+    // PPosition is set by the program, USPosition by the user; both mean the
+    // position is intentional.  Anything else is only the window's initial
+    // geometry and must not suppress compositor-side placement.
+    return (hints->flags
+            & (XCB_ICCCM_SIZE_HINT_P_POSITION | XCB_ICCCM_SIZE_HINT_US_POSITION))
+        != 0;
+}
+
 bool WXWaylandSurface::isBypassManager() const
 {
     W_DC(WXWaylandSurface);

@@ -122,6 +122,13 @@ public:
 
     QRect requestConfigureGeometry() const;
     ConfigureFlags requestConfigureFlags() const;
+    // Whether the client asked the window manager to place this window at a
+    // specific position.  A non-zero X11 creation coordinate is not a position
+    // request: without one of these ICCCM hints the compositor is free to
+    // auto-place the window.  ConfigureRequest flags are checked separately by
+    // the caller because they describe the request that is being handled, not
+    // the long-lived WM_NORMAL_HINTS property.
+    bool hasPositionHint() const;
 
     bool isBypassManager() const;
     bool isInStack() const;
