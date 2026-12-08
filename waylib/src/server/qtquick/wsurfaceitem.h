@@ -9,6 +9,7 @@
 #include <wtextureproviderprovider.h>
 
 #include <QQuickItem>
+#include <QVariantList>
 
 QT_BEGIN_NAMESPACE
 class QSGTexture;
@@ -120,6 +121,8 @@ class WAYLIB_SERVER_EXPORT WSurfaceItem : public QQuickItem
     Q_PROPERTY(QQmlComponent* delegate READ delegate WRITE setDelegate NOTIFY delegateChanged FINAL)
     Q_PROPERTY(QRectF boundingRect READ boundingRect NOTIFY boundingRectChanged)
     Q_PROPERTY(bool backgroundBlurEnabled READ backgroundBlurEnabled NOTIFY backgroundBlurRegionChanged)
+    Q_PROPERTY(QVariantList backgroundBlurRegionRects READ backgroundBlurRegionRects NOTIFY backgroundBlurRegionChanged FINAL)
+    Q_PROPERTY(bool backgroundBlurCoversSurface READ backgroundBlurCoversSurface NOTIFY backgroundBlurRegionChanged FINAL)
     Q_PROPERTY(bool subsurfacesVisible READ subsurfacesVisible WRITE setSubsurfacesVisible NOTIFY subsurfacesVisibleChanged FINAL)
     Q_PROPERTY(bool ready READ isReady NOTIFY readyChanged FINAL)
     QML_NAMED_ELEMENT(SurfaceItem)
@@ -157,8 +160,17 @@ public:
     static WSurfaceItem *fromFocusObject(QObject *focusObject);
 
     // Whether the surface currently has a committed non-empty
-    // ext-background-effect-v1 blur region.
+    // ext-background-effect-v1 blur region, after clipping to the surface.
     bool backgroundBlurEnabled() const;
+
+    // The committed ext-background-effect-v1 blur region, clipped to the
+    // surface size as the protocol requires. Each entry is a surface-local
+    // rectangle {x, y, width, height}.
+    QVariantList backgroundBlurRegionRects() const;
+
+    // True when the clipped blur region covers the whole surface, i.e. the
+    // request is the plain full-window blur case that needs no mask.
+    bool backgroundBlurCoversSurface() const;
 
     WSurface *surface() const;
     void setSurface(WSurface *newSurface);

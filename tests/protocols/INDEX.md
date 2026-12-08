@@ -80,7 +80,7 @@ xdg-shell 由共享 xdg-toplevel 夹具覆盖（多个 toplevel 测试复用）�
 | 协议 | 覆盖等级 | 主要生产结果 |
 | --- | --- | --- |
 | [wayland-alpha-modifier-v1](wayland-alpha-modifier-v1/README.md) | E | 映射 toplevel + `set_multiplier`，回读真实 `wlr_alpha_modifier_surface_v1_state::multiplier` 与 `effectWindowTransparency` 驱动的 `SurfaceContent` 透明度 |
-| [ext-background-effect-v1](ext-background-effect-v1/README.md) | E / P | bind 下发 blur 能力位；`set_blur_region` 双缓冲流转（set/保持/NULL/重启用/destroy）及 `effectBackground` 开关回读真实 `SurfaceWrapper::blur()`；重复关联触发 `background_effect_exists` |
+| [ext-background-effect-v1](ext-background-effect-v1/README.md) | E / P | bind 下发 blur 能力位；`set_blur_region` 双缓冲流转（set/保持/NULL/重启用/destroy）及 `effectBackground` 开关回读真实 `SurfaceWrapper::blur()`；回读 `WSurfaceItem` 裁剪后的逐矩形几何、多矩形、越界裁剪、全窗口覆盖；重复关联触发 `background_effect_exists` |
 | [wayland-cursor-shape-v1](wayland-cursor-shape-v1/README.md) | E | 真实 `wl_pointer` 上 `set_shape`，回读真实 `wlr_cursor_shape_manager_v1::events.request_set_shape` 捕获的 shape 值与请求一致 |
 | [wayland-ext-data-control-v1](wayland-ext-data-control-v1/README.md) | E | 创建 offer 并 `set_selection` 后回读真实 `wlr_seat::selection_source` 非空 |
 | [wayland-ext-foreign-toplevel-list-v1](wayland-ext-foreign-toplevel-list-v1/README.md) | E | 映射 toplevel 后回读真实 `wlr_ext_foreign_toplevel_list_v1::toplevels` 列表非空 |
@@ -173,7 +173,7 @@ request stub 算作 request 覆盖；生成的 client-protocol 文件本身不�
 | 协议 | E 级回读的生产对象 |
 | --- | --- |
 | `alpha-modifier-v1` | `wlr_alpha_modifier_surface_v1_state::multiplier` |
-| `ext-background-effect-v1` | `SurfaceWrapper::blur()` 随客户端 region 非空而启用（含双缓冲保持/NULL 移除/destroy 清除） |
+| `ext-background-effect-v1` | `SurfaceWrapper::blur()` 随客户端 region 裁剪后非空而启用（含双缓冲保持/NULL 移除/destroy 清除），`WSurfaceItem::backgroundBlurRegionRects()` 暴露裁剪后的逐矩形几何与 `backgroundBlurCoversSurface()` |
 | `cursor-shape-v1` | `wlr_cursor_shape_manager_v1::events.request_set_shape` 捕获的 shape |
 | `ext-data-control-v1` | `wlr_seat::selection_source` 非空 |
 | `ext-foreign-toplevel-list-v1` | `wlr_ext_foreign_toplevel_list_v1::toplevels` 列表非空 |

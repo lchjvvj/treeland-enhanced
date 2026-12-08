@@ -60,6 +60,56 @@ static void set_blur_region(struct ext_background_effect_surface_v1 *effect,
 	wl_region_destroy(region);
 }
 
+static void set_blur_region_rects(struct ext_background_effect_surface_v1 *effect,
+		struct wl_compositor *compositor, const int rects[][4], int count) {
+	struct wl_region *region = wl_compositor_create_region(compositor);
+	for (int i = 0; i < count; ++i)
+		wl_region_add(region, rects[i][0], rects[i][1], rects[i][2], rects[i][3]);
+	ext_background_effect_surface_v1_set_blur_region(effect, region);
+	wl_region_destroy(region);
+}
+
+static void set_blur_region_empty(struct ext_background_effect_surface_v1 *effect,
+		struct wl_compositor *compositor) {
+	struct wl_region *region = wl_compositor_create_region(compositor);
+	ext_background_effect_surface_v1_set_blur_region(effect, region);
+	wl_region_destroy(region);
+}
+
+static void set_blur_region_grid(struct ext_background_effect_surface_v1 *effect,
+		struct wl_compositor *compositor, int columns, int rows) {
+	struct wl_region *region = wl_compositor_create_region(compositor);
+	for (int y = 0; y < rows; ++y) {
+		for (int x = 0; x < columns; ++x)
+			wl_region_add(region, x * 8, y * 8, 4, 4);
+	}
+	ext_background_effect_surface_v1_set_blur_region(effect, region);
+	wl_region_destroy(region);
+}
+
+static int has_rect(const struct background_effect_server_state *state,
+		int x, int y, int width, int height) {
+	for (int i = 0; i < state->rect_count; ++i) {
+		if (state->rects[i].x == x && state->rects[i].y == y
+				&& state->rects[i].width == width
+				&& state->rects[i].height == height)
+			return 1;
+	}
+	return 0;
+}
+
+static int expect_rects(const struct background_effect_server_state *state,
+		int count, int covers_surface) {
+	return state->valid && state->rect_count == count
+		&& state->covers_surface == covers_surface;
+}
+
+/* Drives one real compositor frame so the QML blur/mask path is rendered. */
+static int render_once(struct background_effect_server_state *state) {
+	return invoke_on_server_thread(background_effect_render_once, state)
+		&& state->rendered;
+}
+
 static void handle_capabilities(void *data,
 		struct ext_background_effect_manager_v1 *manager, uint32_t flags) {
 	(void)manager;
@@ -121,26 +171,41 @@ int protocol_test_run(const char *socket_name) {
 		}
 	}
 
-	/* set_blur_region + commit: a non-empty region enables full blur. */
+	/* set_blur_region + commit: a non-empty region enables blur and its
+	 * geometry reaches the compositor unchanged (no scaling, no origin
+	 * confusion). */
 	if (!failed) {
 		set_blur_region(effect, tc.compositor, 10, 10, 40, 40);
 		wl_surface_commit(tc.surface);
 		wl_display_roundtrip(conn.display);
-		if (!wait_server_wrapper(&conn, &srv) || !expect_blur(&srv)) {
-			TEST_ERROR("background-effect: expected blur enabled, got valid=%d blur_enabled=%d\n",
-				srv.valid, srv.blur_enabled);
+		if (!wait_server_wrapper(&conn, &srv) || !expect_blur(&srv)
+				|| !expect_rects(&srv, 1, 0)
+				|| !has_rect(&srv, 10, 10, 40, 40)) {
+			TEST_ERROR("background-effect: expected blur rect 10,10 40x40, got valid=%d enabled=%d count=%d covers=%d\n",
+				srv.valid, srv.blur_enabled, srv.rect_count, srv.covers_surface);
+			failed = 1;
+		}
+	}
+
+	/* Force a real compositor frame with the partial region mask active. */
+	if (!failed) {
+		if (!render_once(&srv)) {
+			TEST_ERROR("background-effect: compositor render with region mask failed\n");
 			failed = 1;
 		}
 	}
 
 	/* Double-buffered state: a commit without set_blur_region must keep blur
-	 * enabled (the pending region is not cleared by the move to current). */
+	 * enabled and keep the same geometry (the pending region is not cleared
+	 * by the move to current). */
 	if (!failed) {
 		wl_surface_commit(tc.surface);
 		wl_display_roundtrip(conn.display);
-		if (read_server(&srv) || !expect_blur(&srv)) {
-			TEST_ERROR("background-effect: blur lost after plain commit (valid=%d blur_enabled=%d)\n",
-				srv.valid, srv.blur_enabled);
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| !expect_rects(&srv, 1, 0)
+				|| !has_rect(&srv, 10, 10, 40, 40)) {
+			TEST_ERROR("background-effect: blur lost after plain commit (valid=%d blur_enabled=%d count=%d)\n",
+				srv.valid, srv.blur_enabled, srv.rect_count);
 			failed = 1;
 		}
 	}
@@ -192,24 +257,165 @@ int protocol_test_run(const char *socket_name) {
 		}
 	}
 
+	/* Multiple disjoint rectangles are exposed individually; nothing is
+	 * collapsed into a single bounding box. */
+	if (!failed) {
+		const int rects[][4] = { { 10, 10, 20, 20 }, { 60, 60, 20, 20 } };
+		set_blur_region_rects(effect, tc.compositor, rects, 2);
+		wl_surface_commit(tc.surface);
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| !expect_rects(&srv, 2, 0)
+				|| !has_rect(&srv, 10, 10, 20, 20)
+				|| !has_rect(&srv, 60, 60, 20, 20)) {
+			TEST_ERROR("background-effect: multi-rect region not preserved (count=%d covers=%d)\n",
+				srv.rect_count, srv.covers_surface);
+			failed = 1;
+		}
+	}
+	if (!failed) {
+		if (!render_once(&srv)) {
+			TEST_ERROR("background-effect: compositor render with multi-rect mask failed\n");
+			failed = 1;
+		}
+	}
+
+	/* The protocol requires the compositor to clip the region to the surface
+	 * size. The 128x128 surface clips this request to 100,100 28x28. */
+	if (!failed) {
+		set_blur_region(effect, tc.compositor, 100, 100, 100, 100);
+		wl_surface_commit(tc.surface);
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| !expect_rects(&srv, 1, 0)
+				|| !has_rect(&srv, 100, 100, 28, 28)) {
+			TEST_ERROR("background-effect: region not clipped to surface (count=%d covers=%d)\n",
+				srv.rect_count, srv.covers_surface);
+			failed = 1;
+		}
+	}
+
+	/* A negative origin is clipped to the surface's top-left corner too. */
+	if (!failed) {
+		set_blur_region(effect, tc.compositor, -10, -10, 40, 40);
+		wl_surface_commit(tc.surface);
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| !expect_rects(&srv, 1, 0)
+				|| !has_rect(&srv, 0, 0, 30, 30)) {
+			TEST_ERROR("background-effect: negative-origin region not clipped (count=%d covers=%d)\n",
+				srv.rect_count, srv.covers_surface);
+			failed = 1;
+		}
+	}
+
+	/* An explicit empty region is not the same as NULL but must still
+	 * disable blur. */
+	if (!failed) {
+		set_blur_region_empty(effect, tc.compositor);
+		wl_surface_commit(tc.surface);
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_no_blur(&srv)
+				|| !expect_rects(&srv, 0, 0)) {
+			TEST_ERROR("background-effect: empty region enabled blur (enabled=%d count=%d)\n",
+				srv.blur_enabled, srv.rect_count);
+			failed = 1;
+		}
+	}
+
+	/* A region entirely outside the surface clips to empty and must not
+	 * enable blur anywhere. */
+	if (!failed) {
+		set_blur_region(effect, tc.compositor, 200, 200, 10, 10);
+		wl_surface_commit(tc.surface);
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_no_blur(&srv)
+				|| !expect_rects(&srv, 0, 0)) {
+			TEST_ERROR("background-effect: off-surface region still enabled blur (enabled=%d count=%d)\n",
+				srv.blur_enabled, srv.rect_count);
+			failed = 1;
+		}
+	}
+	if (!failed) {
+		if (!render_once(&srv)) {
+			TEST_ERROR("background-effect: compositor render after blur removal failed\n");
+			failed = 1;
+		}
+	}
+
 	/* NULL region removes the effect on the next commit. */
 	if (!failed) {
 		ext_background_effect_surface_v1_set_blur_region(effect, NULL);
 		wl_surface_commit(tc.surface);
 		wl_display_roundtrip(conn.display);
-		if (read_server(&srv) || !expect_no_blur(&srv)) {
+		if (read_server(&srv) || !expect_no_blur(&srv)
+				|| !expect_rects(&srv, 0, 0)) {
 			TEST_ERROR("background-effect: blur not removed by NULL region\n");
 			failed = 1;
 		}
 	}
 
-	/* Re-enable with a region covering the whole surface. */
+	/* Re-enable with a region covering the whole surface: the mask can be
+	 * skipped, and the compositor reports full coverage explicitly. */
 	if (!failed) {
 		set_blur_region(effect, tc.compositor, 0, 0, 128, 128);
 		wl_surface_commit(tc.surface);
 		wl_display_roundtrip(conn.display);
-		if (read_server(&srv) || !expect_blur(&srv)) {
-			TEST_ERROR("background-effect: blur not re-enabled after NULL\n");
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| !expect_rects(&srv, 1, 1)
+				|| !has_rect(&srv, 0, 0, 128, 128)) {
+			TEST_ERROR("background-effect: full-surface region not reported as covering (count=%d covers=%d)\n",
+				srv.rect_count, srv.covers_surface);
+			failed = 1;
+		}
+	}
+	if (!failed) {
+		if (!render_once(&srv)) {
+			TEST_ERROR("background-effect: compositor render with full-surface blur failed\n");
+			failed = 1;
+		}
+	}
+
+	/* Rapid set/commit cycles without interleaved roundtrips must settle on
+	 * the last committed region and stay renderable. */
+	if (!failed) {
+		for (int i = 0; i < 8; ++i) {
+			set_blur_region(effect, tc.compositor, i * 8, i * 4, 32, 32);
+			wl_surface_commit(tc.surface);
+		}
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| !expect_rects(&srv, 1, 0)
+				|| !has_rect(&srv, 56, 28, 32, 32)) {
+			TEST_ERROR("background-effect: rapid region updates did not settle (enabled=%d count=%d)\n",
+				srv.blur_enabled, srv.rect_count);
+			failed = 1;
+		}
+	}
+	if (!failed) {
+		if (!render_once(&srv)) {
+			TEST_ERROR("background-effect: compositor render after rapid updates failed\n");
+			failed = 1;
+		}
+	}
+
+	/* Pathological regions are bounded before they reach QML.  The test's
+	 * snapshot copies at most BACKGROUND_EFFECT_MAX_RECTS entries, so inspect
+	 * the full count reported by the production accessor. */
+	if (!failed) {
+		set_blur_region_grid(effect, tc.compositor, 10, 10);
+		wl_surface_commit(tc.surface);
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| srv.total_rect_count < 1 || srv.total_rect_count > 64) {
+			TEST_ERROR("background-effect: pathological region was not bounded (enabled=%d total=%d count=%d)\n",
+				srv.blur_enabled, srv.total_rect_count, srv.rect_count);
+			failed = 1;
+		}
+	}
+	if (!failed) {
+		if (!render_once(&srv)) {
+			TEST_ERROR("background-effect: compositor render with bounded region failed\n");
 			failed = 1;
 		}
 	}

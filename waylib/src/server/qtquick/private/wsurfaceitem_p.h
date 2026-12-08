@@ -75,7 +75,14 @@ public:
     QPointer<WSurface> surface;
     QPointer<WToplevelSurface> shellSurface;
     std::unique_ptr<SurfaceState> surfaceState;
+    // Raw committed ext-background-effect-v1 blur region. Kept unclipped so
+    // that a later surface resize can re-clip against the new size instead of
+    // losing the parts that were outside the old surface.
     pixman_region32_t backgroundBlurRegion;
+    // backgroundBlurRegion intersected with the committed surface rect. This
+    // is what consumers observe; the protocol requires the compositor to clip.
+    pixman_region32_t backgroundBlurClippedRegion;
+    bool backgroundBlurCoversSurface = false;
     QQuickItem *contentContainer = nullptr;
     QQmlComponent *delegate = nullptr;
     bool delegateIsDirty = false;

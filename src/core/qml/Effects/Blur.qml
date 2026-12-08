@@ -29,6 +29,14 @@ Item {
     property Item effectContent: blitterLoader.item?.effectContent ?? null
     property bool contentOffscreen: false
     property bool effectEnabled: true
+    // ext-background-effect-v1 blur region, in surface-local coordinates
+    // (which are also this item's local coordinates). An empty list, or a
+    // region that covers the whole surface, means no per-region mask is
+    // applied and the pre-region full-surface behaviour is preserved.
+    property var blurRegionRects: []
+    property bool blurRegionCoversSurface: false
+    readonly property bool useRegionMask:
+        blurRegionRects && blurRegionRects.length > 0 && !blurRegionCoversSurface
     readonly property Item content: blitterLoader.item?.content ?? null
     property alias offscreen: root.contentOffscreen
     // Child items render as an overlay above the blur/glass layer and persist when the blitter unloads.
@@ -53,14 +61,60 @@ Item {
 
             readonly property Item effectContent: contentLoader
 
-            // Dispatch between Liquid Glass and traditional blur via a Loader so only
-            // the active branch is instantiated.  Toggling the DConfig key unloads one
-            // Component and loads the other.
-            Loader {
-                id: contentLoader
+            // ext-background-effect-v1 region mask. It lives inside the blitter
+            // content on purpose: the blitter itself must stay in the main
+            // WBufferRenderer so it can still copy the real backdrop. A QML
+            // layer wrapped around the blitter would move that copy into the
+            // layer FBO, so the effect would sample an empty layer instead of
+            // the desktop (and the Vulkan path fails closed).
+            ShaderEffectSource {
+                id: regionMaskSource
+                // Only alive while a partial region is in use. opacity 0 keeps
+                // the mask texture off screen without affecting the grabbed
+                // texture: the layer grab renders the source item, not this
+                // item's opacity node.
+                visible: root.useRegionMask
+                opacity: 0
+                hideSource: true
+                live: true
+                sourceItem: Item {
+                    width: blitter.width
+                    height: blitter.height
+                    Repeater {
+                        model: root.blurRegionRects
+                        Rectangle {
+                            x: modelData.x
+                            y: modelData.y
+                            width: modelData.width
+                            height: modelData.height
+                            color: "white"
+                        }
+                    }
+                }
+            }
+
+            // Apply the region mask to the finished effect output. This item is
+            // still inside the blitter content tree, so masking it never
+            // changes what the blitter copies as the backdrop.
+            Item {
+                id: effectHost
                 anchors.fill: parent
-                sourceComponent: root.glassEnabled ? glassComponent : blurComponent
-                visible: !root.contentOffscreen
+                layer.enabled: root.useRegionMask
+                layer.effect: MultiEffect {
+                    autoPaddingEnabled: false
+                    maskEnabled: true
+                    maskSource: regionMaskSource
+                }
+
+                // Dispatch between Liquid Glass and traditional blur via a Loader so only
+                // the active branch is instantiated.  Toggling the DConfig key unloads one
+                // Component and loads the other.
+                Loader {
+                    id: contentLoader
+                    anchors.fill: parent
+                    sourceComponent: root.glassEnabled ? glassComponent : blurComponent
+                    visible: !root.contentOffscreen
+                }
             }
 
             Component {

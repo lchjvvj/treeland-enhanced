@@ -11,8 +11,10 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QMetaObject>
+#include <QVariantMap>
 
 #include <wbackend.h>
+#include <woutputrenderwindow.h>
 
 #include <algorithm>
 
@@ -56,19 +58,55 @@ void protocol_test_setup(WaylandServer *server)
 
 // E-level read: report the captured production SurfaceWrapper's committed
 // ext-background-effect-v1 blur state, synced from the protocol surface
-// state on every wl_surface.commit. A non-empty blur region enables full
-// surface blur.
+// state on every wl_surface.commit. The surface item exposes the region
+// clipped to the surface size, which is what the compositor renders.
 void background_effect_read_server_state(void *data)
 {
     auto *state = static_cast<struct background_effect_server_state *>(data);
     state->valid = 0;
     state->blur_enabled = 0;
+    state->covers_surface = 0;
+    state->total_rect_count = 0;
+    state->rect_count = 0;
 
     if (!g_wrapper)
         return;
 
+    auto *surfaceItem = g_wrapper->surfaceItem();
+    if (!surfaceItem)
+        return;
+
     state->valid = 1;
     state->blur_enabled = g_wrapper->blur() ? 1 : 0;
+    state->covers_surface = surfaceItem->backgroundBlurCoversSurface() ? 1 : 0;
+
+    const QVariantList rects = surfaceItem->backgroundBlurRegionRects();
+    state->total_rect_count = int(rects.size());
+    const int count = int(std::min<qsizetype>(rects.size(), BACKGROUND_EFFECT_MAX_RECTS));
+    state->rect_count = count;
+    for (int i = 0; i < count; ++i) {
+        const QVariantMap rect = rects.at(i).toMap();
+        state->rects[i].x = rect.value(QStringLiteral("x")).toInt();
+        state->rects[i].y = rect.value(QStringLiteral("y")).toInt();
+        state->rects[i].width = rect.value(QStringLiteral("width")).toInt();
+        state->rects[i].height = rect.value(QStringLiteral("height")).toInt();
+    }
+}
+
+// Force one real compositor frame after the region changed. This exercises the
+// production SurfaceContent/Blur QML path (including the region mask layer)
+// instead of only reading the cached protocol geometry.
+void background_effect_render_once(void *data)
+{
+    auto *state = static_cast<struct background_effect_server_state *>(data);
+    state->rendered = 0;
+
+    auto *server = WaylandServer::instance();
+    if (!server || !server->window())
+        return;
+
+    server->window()->render();
+    state->rendered = 1;
 }
 
 void background_effect_set_enabled(void *data)

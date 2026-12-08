@@ -27,6 +27,7 @@
 #include <QQuickWindow>
 #include <QSGImageNode>
 #include <QSGRenderNode>
+#include <QVariantMap>
 #include <rhi/qrhi.h>
 
 #include <utility>
@@ -787,7 +788,52 @@ QRectF WSurfaceItem::boundingRect() const
 bool WSurfaceItem::backgroundBlurEnabled() const
 {
     Q_D(const WSurfaceItem);
-    return !pixman_region32_empty(&d->backgroundBlurRegion);
+    // Report the clipped region: a committed region that lies entirely
+    // outside the surface must not enable blur anywhere.
+    return !pixman_region32_empty(&d->backgroundBlurClippedRegion);
+}
+
+// A client-controlled wl_region can contain an arbitrary number of
+// rectangles.  Exposing all of them to QML would let a malicious client
+// create an unbounded Repeater and an unbounded number of scene-graph items.
+// Keep the common region exact; for pathological regions fall back to the
+// bounding rectangle, which is less precise but bounded.
+constexpr int MaxBackgroundBlurRects = 64;
+
+QVariantList WSurfaceItem::backgroundBlurRegionRects() const
+{
+    Q_D(const WSurfaceItem);
+
+    QVariantList list;
+    int rectCount = 0;
+    const auto *rects = pixman_region32_rectangles(&d->backgroundBlurClippedRegion,
+                                                   &rectCount);
+    if (rectCount > MaxBackgroundBlurRects) {
+        const auto *extents = pixman_region32_extents(&d->backgroundBlurClippedRegion);
+        QVariantMap rect;
+        rect.insert(QStringLiteral("x"), extents->x1);
+        rect.insert(QStringLiteral("y"), extents->y1);
+        rect.insert(QStringLiteral("width"), extents->x2 - extents->x1);
+        rect.insert(QStringLiteral("height"), extents->y2 - extents->y1);
+        list.append(rect);
+        return list;
+    }
+    list.reserve(rectCount);
+    for (int i = 0; i < rectCount; ++i) {
+        QVariantMap rect;
+        rect.insert(QStringLiteral("x"), rects[i].x1);
+        rect.insert(QStringLiteral("y"), rects[i].y1);
+        rect.insert(QStringLiteral("width"), rects[i].x2 - rects[i].x1);
+        rect.insert(QStringLiteral("height"), rects[i].y2 - rects[i].y1);
+        list.append(rect);
+    }
+    return list;
+}
+
+bool WSurfaceItem::backgroundBlurCoversSurface() const
+{
+    Q_D(const WSurfaceItem);
+    return d->backgroundBlurCoversSurface;
 }
 
 void WSurfaceItemPrivate::updateBackgroundBlurRegion()
@@ -800,18 +846,56 @@ void WSurfaceItemPrivate::updateBackgroundBlurRegion()
             ? wlr_ext_background_effect_v1_get_surface_state(surface->handle())
             : nullptr;
 
+    bool rawChanged = false;
     if (state) {
-        if (pixman_region32_equal(&state->blur_region, &backgroundBlurRegion))
-            return;
-        pixman_region32_copy(&backgroundBlurRegion, &state->blur_region);
-    } else {
-        if (pixman_region32_empty(&backgroundBlurRegion))
-            return;
+        if (!pixman_region32_equal(&state->blur_region, &backgroundBlurRegion)) {
+            pixman_region32_copy(&backgroundBlurRegion, &state->blur_region);
+            rawChanged = true;
+        }
+    } else if (!pixman_region32_empty(&backgroundBlurRegion)) {
         pixman_region32_clear(&backgroundBlurRegion);
+        rawChanged = true;
     }
 
-    // TODO: convert the pixman region to QRegion and expose it, so consumers
-    // can observe the actual blur geometry instead of just the enabled flag.
+    // The protocol requires the compositor to clip the region to the surface
+    // size. Keep the raw region around so a later surface resize can re-clip
+    // instead of losing the parts that are temporarily outside the surface.
+    pixman_region32_t clipped;
+    pixman_region32_init(&clipped);
+    bool covers = false;
+    if (surface && surface->handle()) {
+        const QSize surfaceSize = surface->size();
+        if (surfaceSize.width() > 0 && surfaceSize.height() > 0
+                && !pixman_region32_empty(&backgroundBlurRegion)) {
+            pixman_region32_intersect_rect(&clipped,
+                                           &backgroundBlurRegion,
+                                           0,
+                                           0,
+                                           surfaceSize.width(),
+                                           surfaceSize.height());
+            if (!pixman_region32_empty(&clipped)) {
+                const pixman_box32_t surfaceRect = {
+                    0,
+                    0,
+                    surfaceSize.width(),
+                    surfaceSize.height(),
+                };
+                covers = pixman_region32_contains_rectangle(&clipped, &surfaceRect)
+                    == PIXMAN_REGION_IN;
+            }
+        }
+    }
+
+    const bool clippedChanged = !pixman_region32_equal(&clipped,
+                                                       &backgroundBlurClippedRegion);
+    const bool coversChanged = covers != backgroundBlurCoversSurface;
+    if (clippedChanged)
+        pixman_region32_copy(&backgroundBlurClippedRegion, &clipped);
+    backgroundBlurCoversSurface = covers;
+    pixman_region32_fini(&clipped);
+
+    if (!rawChanged && !clippedChanged && !coversChanged)
+        return;
 
     Q_EMIT q->backgroundBlurRegionChanged();
 }
@@ -1347,10 +1431,12 @@ WSurfaceItemPrivate::WSurfaceItemPrivate()
 {
     smooth = true;
     pixman_region32_init(&backgroundBlurRegion);
+    pixman_region32_init(&backgroundBlurClippedRegion);
 }
 
 WSurfaceItemPrivate::~WSurfaceItemPrivate()
 {
+    pixman_region32_fini(&backgroundBlurClippedRegion);
     pixman_region32_fini(&backgroundBlurRegion);
 }
 

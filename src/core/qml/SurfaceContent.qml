@@ -82,6 +82,11 @@ Item {
             radiusEnabled: cornerRadius > 0
             radius: root.cornerRadius * root.frameScale
             frameRect: root.effectFrameRect
+            // Waylib reports the committed ext-background-effect-v1 region
+            // already clipped to the surface and in surface-local coordinates,
+            // which are also this item's local coordinates.
+            blurRegionRects: root.surface?.backgroundBlurRegionRects ?? []
+            blurRegionCoversSurface: root.surface?.backgroundBlurCoversSurface ?? false
         }
     }
 
