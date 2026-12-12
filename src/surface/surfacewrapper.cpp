@@ -38,6 +38,7 @@
 #include <QQuickWindow>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
+#include <QTimer>
 #include <QVariant>
 
 #include <cmath>
@@ -1542,6 +1543,20 @@ void SurfaceWrapper::requestSurfaceState(State newSurfaceState, bool animate)
             && startStateChangeAnimation(targetGeometry)) {
             return;
         }
+
+        // A toplevel that mapped maximized has no normal size yet: the client
+        // has never committed one and shouldUpdateNormalGeometry() rejects the
+        // maximized rect.  Snapshot the maximized content now, request the
+        // client's normal size, and start the animation when that size lands.
+        // Forcing the maximized rect into m_normalGeometry here would break
+        // the restore-size invariant and make the window stay full-screen.
+        if (newSurfaceState == State::Normal && !targetGeometry.isValid()
+            && m_type == Type::XdgToplevel && isVisible()
+            && !m_sessionVisibilityChanging
+            && geometryAnimationEnabled(newSurfaceState)
+            && startDeferredRestoreAnimation()) {
+            return;
+        }
     }
 
     applySurfaceState();
@@ -1600,6 +1615,7 @@ bool SurfaceWrapper::applySurfaceState()
 
 void SurfaceWrapper::abortGeometryAnimation()
 {
+    m_pendingRestoreAnimation = false;
     if (m_geometryAnimation) {
         m_geometryAnimation->disconnect(this);
         m_geometryAnimation->deleteLater();
@@ -1910,6 +1926,10 @@ void SurfaceWrapper::retireAnimation(QPointer<QQuickItem> &animation)
 
 void SurfaceWrapper::suspendAnimations()
 {
+    // A pending restore snapshot must not survive a render/session suspension:
+    // its target may never arrive, and the fallback timer belongs to the old
+    // visibility state.
+    m_pendingRestoreAnimation = false;
     const bool geometryPending = m_geometryAnimation;
     const bool windowPending = isWindowAnimationRunning();
     retireAnimation(m_geometryAnimation);
@@ -2036,6 +2056,11 @@ void SurfaceWrapper::geometryChange(const QRectF &newGeo, const QRectF &oldGeome
     if (shouldUpdateNormalGeometry()) {
         setNormalGeometry(newGeometry);
     }
+
+    // The deferred restore animation was waiting for the client to commit the
+    // normal size requested by the 0x0 configure.  Start it now, with the old
+    // maximized content snapshot still held by the animation item.
+    tryStartDeferredRestoreAnimation();
 
     if (widthValid() && heightValid()) {
         resize(newGeometry.size());
@@ -2439,6 +2464,105 @@ bool SurfaceWrapper::startStateChangeAnimation(const QRectF &targetGeometry)
     ok = QMetaObject::invokeMethod(m_geometryAnimation, "start");
     Q_ASSERT(ok);
     return ok;
+}
+
+bool SurfaceWrapper::startDeferredRestoreAnimation()
+{
+    if (!m_renderingEnabled || m_sessionVisibilityChanging || !container())
+        return false;
+    if (m_geometryAnimation) // animation running
+        return false;
+
+    // Create the animation before notifying the client.  GeometryAnimation's
+    // frontEffect captures the current (maximized) content here; the source is
+    // hidden while the client restores its normal size.
+    const QRectF maximizedGeometry = geometry();
+    m_geometryAnimation =
+        m_engine->createGeometryAnimation(this, maximizedGeometry, maximizedGeometry, container());
+    if (!m_geometryAnimation)
+        return false;
+    m_geometryAnimation->setProperty("enableBlur", blur());
+    QObject::connect(m_geometryAnimation, SIGNAL(finished()), this, SLOT(onAnimationFinished()));
+    QObject::connect(m_surfaceItem,
+                     &WSurfaceItem::implicitWidthChanged,
+                     this,
+                     &SurfaceWrapper::onDeferredRestoreSizeChanged,
+                     Qt::UniqueConnection);
+    QObject::connect(m_surfaceItem,
+                     &WSurfaceItem::implicitHeightChanged,
+                     this,
+                     &SurfaceWrapper::onDeferredRestoreSizeChanged,
+                     Qt::UniqueConnection);
+    m_pendingRestoreAnimation = true;
+
+    // Notify the client that it is normal and let it choose its size.  Do not
+    // apply a geometry: the target is the rect it commits, which is not known
+    // yet.  The animation item keeps the maximized snapshot on screen until
+    // geometryChange() supplies that rect.
+    applyShellSurfaceState();
+    resetXdgToplevelSize();
+
+    // A client that never commits a new size must not leave the window frozen
+    // on the snapshot.  One frame is normally enough; allow some slack for a
+    // busy client, then land the state without animation.  The serial keeps a
+    // previous restore's timer from cancelling a newer one.
+    const quint64 serial = ++m_deferredRestoreSerial;
+    QTimer::singleShot(250, this, [this, serial] {
+        if (m_pendingRestoreAnimation && serial == m_deferredRestoreSerial)
+            finishDeferredRestoreAnimation();
+    });
+    return true;
+}
+
+void SurfaceWrapper::finishDeferredRestoreAnimation()
+{
+    if (!m_pendingRestoreAnimation)
+        return;
+
+    m_pendingRestoreAnimation = false;
+    abortGeometryAnimation();
+    applySurfaceState();
+}
+
+void SurfaceWrapper::onDeferredRestoreSizeChanged()
+{
+    if (!m_pendingRestoreAnimation || !m_surfaceItem || !isNormal())
+        return;
+
+    const qreal width = m_surfaceItem->implicitWidth();
+    const qreal height = m_surfaceItem->implicitHeight();
+    if (width <= 0 || height <= 0)
+        return;
+
+    // Do not assign width/height here: that would turn the wrapper's implicit
+    // size into an explicit one and freeze every later interactive resize.
+    // The wrapper follows the surface item's implicit size, exactly as in the
+    // normal restore path; only the restore rect and the animation target have
+    // to be supplied explicitly.
+    if (m_normalGeometry.isEmpty()) {
+        setNormalGeometry(QRectF(alignToPixelGrid(position()), QSizeF(width, height)));
+    }
+
+    tryStartDeferredRestoreAnimation();
+}
+
+void SurfaceWrapper::tryStartDeferredRestoreAnimation()
+{
+    if (!m_pendingRestoreAnimation || !isNormal() || m_normalGeometry.isEmpty()
+        || !m_geometryAnimation) {
+        return;
+    }
+
+    const QPointer<QQuickItem> animation = m_geometryAnimation;
+    m_pendingRestoreAnimation = false;
+    animation->setProperty("toGeometry", m_normalGeometry);
+
+    // Let the geometry/layout pass triggered by the client's normal-size
+    // commit settle before the animation reads toGeometry.
+    if (!QMetaObject::invokeMethod(animation.data(), "start", Qt::QueuedConnection)) {
+        abortGeometryAnimation();
+        applySurfaceState();
+    }
 }
 
 void SurfaceWrapper::onWindowAnimationFinished()

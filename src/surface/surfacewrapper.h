@@ -714,6 +714,14 @@ private:
     Q_SLOT void onPrelaunchGeometryAnimationReady();
     Q_SLOT void onPrelaunchGeometryAnimationFinished();
     bool startStateChangeAnimation(const QRectF &targetGeometry);
+    // Restore an initially-maximized XdgToplevel whose normal size is not known
+    // yet: snapshot the maximized content, ask the client for its normal size,
+    // then animate to the committed rect.  Returns false if the normal path
+    // should be used.
+    bool startDeferredRestoreAnimation();
+    void finishDeferredRestoreAnimation();
+    void tryStartDeferredRestoreAnimation();
+    Q_SLOT void onDeferredRestoreSizeChanged();
     void onWindowAnimationFinished();
     Q_SLOT void onShowAnimationFinished();
     Q_SLOT void onHideAnimationFinished();
@@ -777,6 +785,13 @@ private:
     // client does not report an edge hit-test.
     QPointer<QQuickItem> m_resizeArea;
     QPointer<QQuickItem> m_geometryAnimation;
+    // A geometry animation created before the client's restore configure has
+    // committed its normal size.  It holds the maximized-content snapshot and
+    // is started from geometryChange() once m_normalGeometry is known.
+    bool m_pendingRestoreAnimation = false;
+    // Cancels a stale fallback timer when a new deferred restore starts before
+    // the previous one timed out.
+    quint64 m_deferredRestoreSerial = 0;
     QPointer<QQuickItem> m_coverContent;
     QPointer<QQuickItem> m_prelaunchSplash; // Pre-launch splash item
     QList<WOutput *> m_prelaunchOutputs;    // Outputs for pre-launch splash
