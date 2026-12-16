@@ -33,6 +33,57 @@ static int read_modal(struct xdg_dialog_server_state *state) {
 	return 0;
 }
 
+static int check_on_server(server_thread_callback check) {
+	int ok = 0;
+	return invoke_on_server_thread(check, &ok) && ok;
+}
+
+static int test_show_desktop(struct client_connection *conn, struct xdg_wm_dialog_v1 *manager,
+		struct xdg_toplevel *parent) {
+	struct xdg_toplevel_client background = {0}, pending = {0}, child = {0};
+	struct xdg_dialog_v1 *dialog = NULL;
+	int failed = 1;
+	if (!xdg_toplevel_client_create(conn, &background) || !check_on_server(xdg_dialog_show_desktop)) {
+		TEST_ERROR("xdg-dialog: failed to hide the active background window\n");
+		goto out;
+	}
+	/* Minimizing the background must not drag its new, unmapped child along. */
+	if (!xdg_toplevel_client_create_pending(conn, &pending))
+		goto out;
+	xdg_toplevel_set_parent(pending.toplevel, background.toplevel);
+	if (!xdg_toplevel_client_create_pending(conn, &child))
+		goto out;
+	xdg_toplevel_set_parent(child.toplevel, parent);
+	dialog = xdg_wm_dialog_v1_get_xdg_dialog(manager, child.toplevel);
+	if (!dialog)
+		goto out;
+	xdg_dialog_v1_set_modal(dialog);
+	if (wl_display_roundtrip(conn->display) < 0 || !check_on_server(xdg_dialog_activate_parent)) {
+		TEST_ERROR("xdg-dialog: activating the parent mishandled an unmapped modal\n");
+		goto out;
+	}
+	if (!xdg_toplevel_client_complete_map(conn, &child) || !check_on_server(xdg_dialog_check_restore)) {
+		TEST_ERROR("xdg-dialog: inconsistent focus after modal map or desktop toggle\n");
+		goto out;
+	}
+	if (!check_on_server(xdg_dialog_check_invalidation)) {
+		TEST_ERROR("xdg-dialog: failed to retain focus or restore the modal group after invalidation\n");
+		goto out;
+	}
+	if (!check_on_server(xdg_dialog_check_redirect)) {
+		TEST_ERROR("xdg-dialog: inconsistent focus after a reentrant activation change\n");
+		goto out;
+	}
+	failed = 0;
+out:
+	if (dialog)
+		xdg_dialog_v1_destroy(dialog);
+	xdg_toplevel_client_destroy(&child);
+	xdg_toplevel_client_destroy(&pending);
+	xdg_toplevel_client_destroy(&background);
+	return failed;
+}
+
 int protocol_test_run(const char *socket_name) {
 	struct client_connection conn;
 	if (!client_connect(&conn, socket_name)) {
@@ -105,6 +156,10 @@ int protocol_test_run(const char *socket_name) {
 		}
 	}
 
+	if (!failed) {
+		xdg_dialog_v1_unset_modal(dialog);
+		failed = test_show_desktop(&conn, manager, tc.toplevel);
+	}
 	if (dialog != NULL)
 		xdg_dialog_v1_destroy(dialog);
 	if (manager != NULL)

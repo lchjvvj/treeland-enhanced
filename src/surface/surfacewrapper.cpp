@@ -1861,18 +1861,22 @@ void SurfaceWrapper::setRenderingEnabled(bool enabled)
     updateVisible();
 }
 
-void SurfaceWrapper::updateVisible()
+bool SurfaceWrapper::shouldBeVisible(bool ignoreShowDesktop) const
 {
-    if (m_wrapperAboutToRemove)
-        return;
     const bool mapped = surface() && surface()->mapped();
     // A pure splash must not depend on its child's effective visibility:
     // hiding this wrapper also hides that child, preventing later restoration.
     const bool splash = m_prelaunchSplash
         && (m_type == Type::SplashScreen || m_prelaunchSplash->isVisible());
-    bool isVisible = m_renderingEnabled && !m_hideByWorkspace && !isMinimized() && (mapped || splash)
-        && m_socketEnabled && m_hideByshowDesk && !m_confirmHideByLockScreen;
-    setVisible(isVisible);
+    return m_renderingEnabled && !m_hideByWorkspace && !isMinimized() && (mapped || splash)
+        && m_socketEnabled && (ignoreShowDesktop || m_hideByshowDesk) && !m_confirmHideByLockScreen;
+}
+
+void SurfaceWrapper::updateVisible()
+{
+    if (m_wrapperAboutToRemove)
+        return;
+    setVisible(shouldBeVisible());
 }
 
 void SurfaceWrapper::updateSubSurfaceStacking()
@@ -2794,6 +2798,11 @@ void SurfaceWrapper::setBorderVisible(bool visible)
 
 void SurfaceWrapper::minimize(bool onAnimation)
 {
+    minimizeImpl(onAnimation, MinimizeScope::WithTransients);
+}
+
+void SurfaceWrapper::minimizeImpl(bool onAnimation, MinimizeScope scope)
+{
     if (m_wrapperAboutToRemove)
         return;
 
@@ -2817,7 +2826,8 @@ void SurfaceWrapper::minimize(bool onAnimation)
 
     // Keep modal/parent minimize linkage ahead of this surface's own state change
     // so focus fallback never sees the parent in the old state first.
-    if (modal() && m_parentSurface && !m_parentSurface->isMinimized())
+    if (scope == MinimizeScope::WithTransients && modal() && m_parentSurface
+        && !m_parentSurface->isMinimized())
         m_parentSurface->minimize(false);
 
     m_shellSurface->setMinimize(true);
@@ -2828,11 +2838,13 @@ void SurfaceWrapper::minimize(bool onAnimation)
     updateFocusControlState(FocusControlState::UnMinimized, false);
     updateVisible();
 
-    for (SurfaceWrapper *child : std::as_const(m_subSurfaces)) {
-        if (child->modal())
-            continue; // Modal children stay visible when parent is minimized.
-        if (!child->isMinimized())
-            child->minimize(false);
+    if (scope == MinimizeScope::WithTransients) {
+        for (SurfaceWrapper *child : std::as_const(m_subSurfaces)) {
+            if (child->modal())
+                continue; // Modal children stay visible when parent is minimized.
+            if (!child->isMinimized())
+                child->minimize(false);
+        }
     }
 
     if (onAnimation)

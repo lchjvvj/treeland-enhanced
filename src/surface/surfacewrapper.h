@@ -646,6 +646,7 @@ private:
                                 Type type); // Transition from pre-launch mode to normal mode
     void updateBoundingRect();
     void updateVisible();
+    bool shouldBeVisible(bool ignoreShowDesktop = false) const;
     void setRenderingEnabled(bool enabled);
     void syncRenderingState();
     void suspendAnimations();
@@ -698,6 +699,8 @@ private:
 #endif
     void updateSizeCapabilities();
     void setModal(bool modal);
+    enum class MinimizeScope { WithTransients, SingleSurface };
+    void minimizeImpl(bool onAnimation, MinimizeScope scope);
     void startMinimizeAnimation(const QRectF &iconGeometry, uint direction);
     Q_SLOT void onMinimizeAnimationFinished();
     void startShowDesktopAnimation(bool show);

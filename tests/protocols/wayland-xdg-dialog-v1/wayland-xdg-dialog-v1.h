@@ -26,6 +26,11 @@ struct xdg_dialog_server_state {
 /* Defined in setup.cpp; runs on the compositor thread via
  * invoke_on_server_thread() and fills *data with the wrapper's modal flag. */
 void xdg_dialog_read_server_state(void *data);
+void xdg_dialog_show_desktop(void *data);
+void xdg_dialog_activate_parent(void *data);
+void xdg_dialog_check_restore(void *data);
+void xdg_dialog_check_invalidation(void *data);
+void xdg_dialog_check_redirect(void *data);
 
 #ifdef __cplusplus
 }

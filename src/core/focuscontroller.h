@@ -36,7 +36,7 @@ public:
                               WSeat *seat);
     SurfaceWrapper *keyboardFocusSurface() const;
     SurfaceWrapper *activatedSurface() const;
-    void setActivatedSurface(SurfaceWrapper *wrapper, WSeat *seat, bool raise = true,
+    bool setActivatedSurface(SurfaceWrapper *wrapper, WSeat *seat, bool raise = true,
                              Qt::FocusReason reason = Qt::OtherFocusReason);
     WSeat *getLastInteractingSeat(SurfaceWrapper *surface) const;
     void updateSurfaceSeatInteraction(SurfaceWrapper *surface, WSeat *seat);

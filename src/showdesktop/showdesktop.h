@@ -4,6 +4,7 @@
 #pragma once
 
 #include <QObject>
+#include <QPointer>
 
 class WaylandServer;
 class OutputManager;
@@ -31,7 +32,10 @@ Q_SIGNALS:
     void stateChanged();
 
 private:
+    void finishShowDesktop(bool minimize, SurfaceWrapper *excludeSurface);
+
     WaylandServer *m_server = nullptr;
     OutputManager *m_outputManager = nullptr;
     State m_showDesktop = State::Normal;
+    QList<QPointer<SurfaceWrapper>> m_hiddenSurfaces;
 };

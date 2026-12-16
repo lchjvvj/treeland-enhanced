@@ -27,6 +27,19 @@
 #include <QDateTime>
 #include <QPointer>
 
+namespace {
+bool canActivate(WaylandServer *server, SurfaceWrapper *surface)
+{
+    auto *workspace = server->workspace();
+    auto *current = workspace ? workspace->current() : nullptr;
+    return surface && !surface->isAboutToRemove() && !surface->isMinimized()
+        && surface->hasActiveCapability() && surface->acceptKeyboardFocus()
+        && server->sessionManager()->isActiveWindow(surface)
+        && current && surface->showOnWorkspace(current->id());
+}
+
+} // namespace
+
 FocusController::FocusController(WaylandServer *server)
     : QObject(server)
     , m_server(server)
@@ -85,7 +98,8 @@ void FocusController::activateSurface(SurfaceWrapper *wrapper,
     }
 
     if (!wrapper || wrapper->hasActiveCapability()) {
-        setActivatedSurface(wrapper, seat, raise, reason);
+        if (!setActivatedSurface(wrapper, seat, raise, reason))
+            return;
     } else {
         qCCritical(lcTlShell)
             << "Trying to activate a surface which doesn't have ActiveCapability!";
@@ -128,20 +142,24 @@ void FocusController::forceActivateSurface(SurfaceWrapper *wrapper, Qt::FocusRea
         }
     }
 
-    m_server->restoreFromShowDesktop(wrapper);
+    const QPointer<SurfaceWrapper> target = wrapper;
+    m_server->restoreFromShowDesktop(target);
+    if (!target || target->isAboutToRemove())
+        return;
 
-    if (wrapper->isMinimized()) {
-        wrapper->restoreFromMinimized(restoreAnimation);
+    if (target->isMinimized()) {
+        target->restoreFromMinimized(restoreAnimation);
     }
 
-    if (!wrapper->surface()->mapped()) {
-        qCWarning(lcTlShell) << "Can't activate unmapped surface: " << wrapper;
+    if (!target || target->isAboutToRemove() || !target->surface() || !target->surface()->mapped()) {
+        qCWarning(lcTlShell) << "Can't activate unmapped surface: " << target.data();
         return;
     }
 
-    if (!wrapper->showOnWorkspace(m_server->workspace()->current()->id()))
-        m_server->workspace()->switchTo(m_server->workspace()->modelIndexOfSurface(wrapper));
-    activateSurface(wrapper, reason, seat);
+    if (!target->showOnWorkspace(m_server->workspace()->current()->id()))
+        m_server->workspace()->switchTo(m_server->workspace()->modelIndexOfSurface(target));
+    if (target && !target->isAboutToRemove())
+        activateSurface(target, reason, seat);
 }
 
 SurfaceWrapper *FocusController::keyboardFocusSurface() const
@@ -168,14 +186,14 @@ SurfaceWrapper *FocusController::activatedSurface() const
     return seatContainer ? seatContainer->activatedSurface() : nullptr;
 }
 
-void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WSeat *seat,
+bool FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WSeat *seat,
                                           bool raise, Qt::FocusReason reason)
 {
-    if (newActivateSurface && !m_server->sessionManager()->isActiveWindow(newActivateSurface))
-        return;
+    if (newActivateSurface && !canActivate(m_server, newActivateSurface))
+        return false;
     if (!m_server->rootContainer()) {
         qCWarning(lcTlCore) << "Cannot set activated surface: root surface container is null";
-        return;
+        return false;
     }
 
     WSeat *targetSeat = seat ? seat : m_server->seat();
@@ -184,12 +202,13 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
     if (!seatContainer) {
         qCWarning(lcTlCore) << "Cannot set activated surface: no seat container for seat"
                             << targetSeat;
-        return;
+        return false;
     }
 
     const QPointer<SurfaceWrapper> target = newActivateSurface;
     const QPointer<SurfaceWrapper> previous = seatContainer->activatedSurface();
-    bool unchanged = previous == target;
+    const bool wasShowingDesktop = target && m_server->showDesktopState() == ShowDesktop::State::Show;
+    bool unchanged = previous == target && !wasShowingDesktop;
 #ifndef DISABLE_XWAYLAND
     // Focus fallback deliberately leaves the window in place. A later
     // click on its exposed part must still raise it in both stacks.
@@ -198,53 +217,68 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
         unchanged = false;
 #endif
     if (unchanged)
-        return;
+        return true;
+    const bool clearing = !newActivateSurface;
+    const bool isPrimarySeat = targetSeat == m_server->seat();
+    const auto valid = [&] {
+        // A deleted target is not a request to clear activation.
+        return seatContainer && (clearing || canActivate(m_server, target));
+    };
+    const auto current = [&] {
+        return valid() && seatContainer->activatedSurface() == target;
+    };
 
     if (raise && target) {
         target->stackToLast();
-        if (!target || !seatContainer || seatContainer->activatedSurface() != previous)
-            return;
+        if (!valid() || seatContainer->activatedSurface() != previous)
+            return false;
 #ifndef DISABLE_XWAYLAND
         target->raiseXWaylandStacking();
 #endif
     }
 
-    if (previous == target)
-        return;
+    if (wasShowingDesktop)
+        m_server->cancelShowDesktop(target);
 
-    const bool isPrimarySeat = (targetSeat == m_server->seat());
-    auto *oldPrimarySurface = isPrimarySeat ? activatedSurface() : nullptr;
-
-    if (oldPrimarySurface)
-        oldPrimarySurface->setActivate(false);
-
-    bool wasShowingDesktop = false;
-
-    if (newActivateSurface) {
-        if (m_server->showDesktopState() == ShowDesktop::State::Show) {
-            m_server->cancelShowDesktop(newActivateSurface);
-            newActivateSurface->setHideByShowDesk(true);
-            wasShowingDesktop = true;
+    // Minimizing the old window can clear the seat synchronously. A different
+    // non-null owner, however, is a newer activation and must win.
+    const QPointer<SurfaceWrapper> old = seatContainer ? seatContainer->activatedSurface() : nullptr;
+    if (old != target && (!old || old == previous) && valid()) {
+        const bool deactivate = isPrimarySeat && old && old->isActivated();
+        if (deactivate)
+            old->setActivate(false);
+        if (valid() && seatContainer->activatedSurface() == old) {
+            seatContainer->setActivatedSurface(target, reason);
+        } else if (deactivate && seatContainer && seatContainer->activatedSurface() == old
+                   && canActivate(m_server, old)) {
+            old->setActivate(true);
         }
-
-        Q_ASSERT(newActivateSurface->hasActiveCapability());
-        m_server->workspace()->pushActivedSurface(newActivateSurface);
     }
 
-    // SeatSurfaceManager emits activatedSurfaceChanged, and RootSurfaceContainer forwards
-    // it for the primary seat. Do not emit WaylandServer::activatedSurfaceChanged again here.
-    seatContainer->setActivatedSurface(newActivateSurface, reason);
-
-    // This also restores keyboard focus on the other seats; the caller's subsequent
-    // requestKeyboardFocus() only covers the target seat.
+    // Restore the other seats even if this request was superseded or invalidated.
     if (wasShowingDesktop)
         m_server->restoreShowDesktopFocus();
 
-    if (isPrimarySeat && newActivateSurface) {
-        Q_ASSERT(newActivateSurface->hasActiveCapability());
-        newActivateSurface->setActivate(true);
+    // Both activatedSurfaceChanged and focus restoration can re-enter activation.
+    // Only the winning request may update history, the client and keyboard focus.
+    if (!current()) {
+        // Inactivation clears the seat without choosing a fallback if the new
+        // window lost its capability before it received keyboard focus.
+        if (!clearing && seatContainer && !seatContainer->activatedSurface() && old
+            && seatContainer->keyboardFocusSurface() == old && !canActivate(m_server, target))
+            setActivatedSurface(old, targetSeat, /*raise=*/false);
+        return false;
+    }
+    if (target && target != old) {
+        Q_ASSERT(target->hasActiveCapability());
+        m_server->workspace()->pushActivedSurface(target);
+        if (isPrimarySeat)
+            target->setActivate(true);
+        if (!current())
+            return false;
     }
 
+    return true;
 }
 
 void FocusController::onRenderWindowActiveFocusItemChanged()

@@ -10,6 +10,17 @@
 #include "seat/seatmanager.h"
 #include "surface/surfacewrapper.h"
 
+#include <utility>
+
+namespace {
+SurfaceWrapper *transientRoot(SurfaceWrapper *surface)
+{
+    while (surface && surface->parentSurface())
+        surface = surface->parentSurface();
+    return surface;
+}
+} // namespace
+
 ShowDesktop::ShowDesktop(WaylandServer *server, OutputManager *outputManager)
     : QObject(server),
     m_server(server),
@@ -26,21 +37,29 @@ void ShowDesktop::setState(State state)
     if (m_showDesktop == state)
         return;
 
-    m_showDesktop = state;
-    Q_EMIT stateChanged();
-    const auto &surfaces = m_outputManager->workspaceSurfaces();
-    for (auto &surface : surfaces) {
-        if (surface->isMinimized()) {
-            continue;
-        }
-        if (state == State::Normal) {
-            surface->startShowDesktopAnimation(true);
-        } else if (state == State::Show) {
-            surface->startShowDesktopAnimation(false);
-        }
+    if (state == State::Normal) {
+        finishShowDesktop(/*minimize=*/false, nullptr);
+        restoreShowDesktopFocus();
+        return;
     }
 
-    if (state == State::Show) {
+    // The workspace and its transient tree can change while the desktop is shown.
+    // Remember only the windows we actually hide, in paint order.
+    const auto surfaces = m_outputManager->workspaceSurfaces();
+    for (auto *surface : surfaces) {
+        if (!surface->isAboutToRemove() && surface->isVisible() && surface->shouldBeVisible())
+            m_hiddenSurfaces.append(surface);
+    }
+    m_showDesktop = state;
+    Q_EMIT stateChanged();
+    const auto hidden = m_hiddenSurfaces;
+    for (const auto &surface : hidden) {
+        if (m_showDesktop != State::Show)
+            return;
+        if (surface && !surface->isAboutToRemove() && surface->shouldBeVisible())
+            surface->startShowDesktopAnimation(false);
+    }
+    if (m_showDesktop == State::Show) {
         // Find the desktop background surface first
         SurfaceWrapper *desktopSurface = nullptr;
         const auto &backgroundSurfaces = m_server->shellHandler()->backgroundContainer()->surfaces();
@@ -67,8 +86,6 @@ void ShowDesktop::setState(State state)
             // on focus loss exit.
             m_server->requestKeyboardFocus(desktopSurface, Qt::OtherFocusReason, seat);
         }
-    } else {
-        restoreShowDesktopFocus();
     }
 }
 
@@ -85,16 +102,38 @@ void ShowDesktop::cancelShowDesktop(SurfaceWrapper *excludeSurface)
 {
     if (m_showDesktop != State::Show)
         return;
+    const QPointer<SurfaceWrapper> target = excludeSurface;
+    finishShowDesktop(/*minimize=*/true, target);
+    if (target)
+        target->setHideByShowDesk(true);
+}
+
+void ShowDesktop::finishShowDesktop(bool minimize, SurfaceWrapper *excludeSurface)
+{
+    const QPointer<SurfaceWrapper> excludedRoot = transientRoot(excludeSurface);
+    const auto hidden = std::exchange(m_hiddenSurfaces, {});
     m_showDesktop = State::Normal;
     Q_EMIT stateChanged();
-    const auto &surfaces = m_outputManager->workspaceSurfaces();
-    for (auto &surface : surfaces) {
-        if (surface == excludeSurface)
+    for (const auto &surface : hidden) {
+        // A true m_hideByshowDesk already permits display (e.g. explicitly restored).
+        if (!surface || surface == excludeSurface || surface->isAboutToRemove()
+            || surface->m_hideByshowDesk)
             continue;
-        if (!surface->isMinimized() && !surface->isVisible()) {
+        if (!surface->shouldBeVisible(/*ignoreShowDesktop=*/true)) {
             surface->setHideByShowDesk(true);
-            surface->minimize(/*onAnimation=*/ false);
+            continue;
         }
+        if (!minimize) {
+            surface->startShowDesktopAnimation(true);
+            continue;
+        }
+
+        // Process each participant once. Normal minimize propagation could pull in
+        // a newly created child or minimize the activation target through a modal.
+        if (!excludedRoot || transientRoot(surface) != excludedRoot)
+            surface->minimizeImpl(false, SurfaceWrapper::MinimizeScope::SingleSurface);
+        if (surface)
+            surface->setHideByShowDesk(true);
     }
 }
 
@@ -102,9 +141,11 @@ void ShowDesktop::restoreFromShowDesktop(SurfaceWrapper *activeSurface)
 {
     if (m_showDesktop != State::Show)
         return;
-    cancelShowDesktop(activeSurface);
-    if (activeSurface) {
-        activeSurface->restoreFromMinimized();
-    }
+    const QPointer<SurfaceWrapper> target = activeSurface;
+    // Let restoreFromMinimized clear the target's temporary hide itself, so
+    // explicit activation from the dock still runs the restore animation.
+    finishShowDesktop(/*minimize=*/true, target);
+    if (target)
+        target->restoreFromMinimized();
     restoreShowDesktopFocus();
 }
