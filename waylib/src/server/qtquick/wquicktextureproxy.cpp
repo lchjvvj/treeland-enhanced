@@ -4,8 +4,10 @@
 
 #include "wquicktextureproxy.h"
 #include "wquicktextureproxy_p.h"
+#include "wsgdamageframe_p.h"
 
 #include <QSGImageNode>
+#include <QScopedValueRollback>
 #include <private/qquickitem_p.h>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
@@ -220,6 +222,30 @@ public:
     }
 
 private:
+    void updateMirror(QSGTexture *texture, const QRegion &scene)
+    {
+        using WSGBatchRenderer::ImageUpdate;
+        const QRectF source = m_image->sourceRect();
+        const QRectF target = m_image->rect();
+        const bool simple = source.isValid() && source == QRectF(QPointF(), texture->textureSize())
+            && target.isValid() && !texture->isAtlasTexture()
+            && m_image->textureCoordinatesTransform() == QSGImageNode::NoTransform
+            && m_image->mipmapFiltering() == QSGTexture::None
+            && m_image->anisotropyLevel() == QSGTexture::AnisotropyNone;
+        ImageUpdate update{m_image, {}};
+        if (simple) {
+            QTransform map;
+            map.translate(target.x(), target.y());
+            map.scale(target.width() / source.width(), target.height() / source.height());
+            for (const auto &rect : scene)
+                update.local.append(map.mapRect(QRectF(rect).adjusted(-1, -1, 1, 1) & source));
+        }
+        QScopedValueRollback<const ImageUpdate *> scope(ImageUpdate::current, simple ? &update : nullptr);
+        m_image->setTexture(texture);
+        // A snapshot can change in place without changing its QSGTexture.
+        m_image->markDirty(QSGNode::DirtyMaterial);
+    }
+
     void onTextureChanged() {
         if (!m_image)
             return;
@@ -227,8 +253,18 @@ private:
         auto texture = m_tp ? m_tp->texture() : nullptr;
 
         if (texture) {
-            m_image->setTexture(texture);
-            m_image->markDirty(QSGNode::DirtyMaterial);
+            const auto *update = WSGBatchRenderer::MirrorUpdate::current;
+            if (update && update->provider == m_tp) {
+                if (update->scene) {
+                    updateMirror(texture, *update->scene);
+                } else {
+                    m_image->setTexture(texture);
+                    if (WSGBatchRenderer::damageMode() != WSGBatchRenderer::DamageMode::Off)
+                        m_image->markDirty(QSGNode::DirtyMaterial);
+                }
+            } else {
+                m_image->setTexture(texture);
+            }
             if (m_owner && !m_owner->sourceRect().isValid())
                 m_image->setSourceRect(QRectF(QPointF(), texture->textureSize()));
         } else {

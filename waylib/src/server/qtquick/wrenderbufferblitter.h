@@ -18,6 +18,8 @@ class Q_DECL_EXPORT WRenderBufferBlitter : public QQuickItem, public WObject
     Q_PRIVATE_PROPERTY(WRenderBufferBlitter::d_func(), QQmlListProperty<QObject> data READ data DESIGNABLE false)
     Q_PROPERTY(QQuickItem* content READ content CONSTANT)
     Q_PROPERTY(bool offscreen READ offscreen WRITE setOffscreen NOTIFY offscreenChanged FINAL)
+    // Only for effects whose entire output is confined to the blitter quad.
+    Q_PROPERTY(bool boundedContent MEMBER m_boundedContent NOTIFY boundedContentChanged FINAL)
     QML_NAMED_ELEMENT(RenderBufferBlitter)
 
 public:
@@ -35,12 +37,14 @@ public:
 
 Q_SIGNALS:
     void offscreenChanged();
+    void boundedContentChanged();
 
 private Q_SLOTS:
     void invalidateSceneGraph();
 
 private:
     static QAtomicInt s_liveCount;
+    bool m_boundedContent = false;
 
     QSGNode *updatePaintNode(QSGNode *, UpdatePaintNodeData *) override;
     void itemChange(ItemChange, const ItemChangeData &) override;

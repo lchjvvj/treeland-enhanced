@@ -826,6 +826,9 @@ struct Q_DECL_HIDDEN BufferData {
     QRhi *vulkanBackdropRhi = nullptr;
     bool vulkanBackdropUnavailableLogged = false;
     bool colorPreserved = false;
+    // Bound to the lifetime of this import, not a recycled wlr_buffer address
+    // or a QRhi frame slot. The owning WBufferRenderer has a single history.
+    quint64 contentVersion = 0;
 
     static inline void cleanupWindowRenderTarget(QQuickWindowRenderTarget &target) {
         {
@@ -976,6 +979,18 @@ bool WRenderHelper::RenderTarget::colorPreserved() const
         return false;
     auto data = d->data.lock();
     return data ? data->colorPreserved : false;
+}
+
+quint64 WRenderHelper::RenderTarget::takeContentVersion()
+{
+    auto data = d->data.lock();
+    return data ? std::exchange(data->contentVersion, 0) : 0;
+}
+
+void WRenderHelper::RenderTarget::setContentVersion(quint64 version)
+{
+    if (auto data = d->data.lock())
+        data->contentVersion = version;
 }
 
 static constexpr WGlobal::ColorLoadPolicy resolveColorLoadPolicy(
@@ -1261,16 +1276,15 @@ static bool createRhiRenderTarget(const QRhiColorAttachment &colorAttachment,
                                   bool withDepthStencil = true,
                                   QRhiRenderBuffer *sharedDepthStencil = nullptr)
 {
-    // A single-source Vulkan blitter keeps the 2D depth buffer disabled, so its
-    // backdrop targets are created without a depth attachment and the
-    // attachment would only add a full-attachment depth load/store to every
-    // pass split. All other callers (including the GLES2 path) keep the depth
-    // attachment exactly as before.
+    // Unclipped 2D targets on both GLES2 and Vulkan omit the depth-stencil
+    // attachment entirely; clip nodes request it explicitly through
+    // Renderer::needsDepthStencil(). This avoids allocating and clearing a
+    // full-size depth attachment for the common painter-order case.
     //
-    // The preserve target reuses the main target's depth-stencil render buffer
-    // when both are created. They are never active at the same time and the
-    // preserve target does not preserve depth contents, so a second full-size
-    // depth buffer is pure waste.
+    // The Vulkan preserve target reuses the main target's depth-stencil render
+    // buffer when both are created. They are never active at the same time and
+    // the preserve target does not preserve depth contents, so a second
+    // full-size depth buffer is pure waste.
     std::unique_ptr<QRhiRenderBuffer> depthStencil;
     if (withDepthStencil && !sharedDepthStencil) {
         depthStencil.reset(
@@ -2345,16 +2359,16 @@ WRenderHelper::RenderTarget WRenderHelper::acquireRenderTarget(QQuickRenderContr
         if (data->buffer == buffer) {
             if (isSoftware && !refreshSoftwarePaintDevice(data.get(), buffer))
                 return {};
-            if (isVulkan && withDepthStencil != data->depthStencilUsed) {
+            if (!isSoftware && withDepthStencil != data->depthStencilUsed) {
                 // withDepthStencil is the authoritative decision for this
-                // renderer (usesDepthBuffer() for the primary output renderer,
-                // or "single-source blitter" for a layer renderer). Rebuild in
-                // both directions; the transition happens only when a blitter
-                // appears/disappears, not every frame. nativeRenderTarget keeps
-                // the original native image description so the rebuild does
-                // not lose the wlroots image.
+                // renderer (needsDepthStencil() is based on depth usage,
+                // clip nodes and inherited clips). Rebuild in both directions;
+                // the transition only happens when a clip or blitter appears
+                // or disappears, not every frame. nativeRenderTarget keeps the
+                // original native image description so the rebuild does not
+                // lose the wlroots image.
                 qCWarning(lcWlRenderHelper)
-                    << "Recreating Vulkan render target for buffer" << buffer
+                    << "Recreating render target for buffer" << buffer
                     << "to change depth-stencil from" << data->depthStencilUsed
                     << "to" << withDepthStencil;
                 if (!d->ensureRhiRenderTarget(rc, data.get(), flags,

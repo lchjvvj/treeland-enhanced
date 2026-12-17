@@ -221,12 +221,39 @@ public:
         });
         m_present.init(&output()->events.present, this, &OutputHelper::present);
         m_destroy.init(&output()->events.destroy, this, &OutputHelper::discardFeedback);
+        if (WSGBatchRenderer::damageMode() != WSGBatchRenderer::DamageMode::Off
+            && WRenderHelper::getGraphicsApi() != QSGRendererInterface::Software)
+            m_damage.init(&output()->events.damage, this, &OutputHelper::outputDamaged);
+    }
+
+    void outputDamaged(wlr_output_event_damage *event)
+    {
+        // Already buffer-local, independent of the scene's DPR/transform.
+        // Hardware cursor moves only request a state commit, not this event.
+        if (event->damage && pixman_region32_not_empty(event->damage)) {
+            if (pixman_region32_n_rects(event->damage) > WSGBatchRenderer::DamageHistory::MaxRects)
+                bufferRenderer()->addOutputDamage(QRect(QPoint(), pendingSize()));
+            else
+                bufferRenderer()->addOutputDamage(WTools::fromPixmanRegion(event->damage));
+            if (!renderWindow()->inRendering()) {
+                update();
+            } else if (!std::exchange(m_damageDeferred, true)) {
+                // commit clears needs_frame, then resetState clears the
+                // dirty bit. Re-arm after both unless a primary pass in
+                // this frame already picked up the new damage.
+                connect(renderWindow(), &WOutputRenderWindow::renderEnd, this, [this] {
+                    if (std::exchange(m_damageDeferred, false))
+                        update();
+                }, Qt::SingleShotConnection);
+            }
+        }
     }
 
     void discardFeedback()
     {
         m_present.disconnect();
         m_destroy.disconnect();
+        m_damage.disconnect();
         m_feedback.clear();
     }
 
@@ -446,12 +473,13 @@ private:
     QList<LayerData*> m_layers;
     QPointer<WBufferRenderer> m_lastCommitBuffer;
     bool m_frameRevoked = false;
+    bool m_damageDeferred = false;
     bool m_retryLayerComposite = false;
     static constexpr int retryCooldownMs = 500;
     QTimer retryTimer;
     ExtraState retryState = nullptr;
     int retryCount = 0;
-    WScopedListener m_present, m_destroy;
+    WScopedListener m_present, m_destroy, m_damage;
     QHash<quint32, QVector<std::shared_ptr<wlr_presentation_feedback>>> m_feedback;
     // only for render cursor
     QPointer<WBufferRenderer> m_cursorRenderer;
@@ -591,6 +619,8 @@ public:
 
     QRhi::FrameOpResult beginFrameChecked()
     {
+        if (WSGBatchRenderer::failDamageStage("begin"))
+            return QRhi::FrameOpError;
         QQuickRenderControl::beginFrame();
 
         auto *d = QQuickRenderControlPrivate::get(this);
@@ -994,7 +1024,31 @@ wlr_buffer *OutputHelper::beginRender(WBufferRenderer *renderer,
                                     WGlobal::ColorLoadPolicy mode)
 {
     if (renderer == bufferRenderer()) {
+        m_damageDeferred = false;
         snapshotFrameConfig(outputViewport());
+    }
+    if (WSGBatchRenderer::damageMode() != WSGBatchRenderer::DamageMode::Off) {
+        // Plane assignment happens after this pass. An uncertain overlay
+        // must never be blended on top of its own old pixels.
+        const bool softwareCursor = output()->software_cursor_locks > 0;
+        const bool layer = std::any_of(m_layers.cbegin(), m_layers.cend(), [softwareCursor](const LayerData *data) {
+            return data->layer->isEnabled() && data->layer->needsComposite()
+                && (softwareCursor || data->mapFromLayer || !(data->layer->layer->flags() & WOutputLayer::Cursor));
+        });
+        const auto api = WRenderHelper::getGraphicsApi(renderWindowD()->rc());
+        const bool supportsDamage = api == QSGRendererInterface::OpenGL
+            || api == QSGRendererInterface::Vulkan;
+        if (renderer == bufferRenderer() && renderer->sourceCount() == 1
+            && mode == WGlobal::ColorLoadPolicy::DontCare && !hasExtraState()
+            && !outputViewport()->offscreen()
+            && supportsDamage
+            && !layer && !m_output2 && !m_retryLayerComposite && !retryingLayersInSoftware()) {
+            flags |= WBufferRenderer::TrackDamage;
+        } else {
+            qCDebug(lcWlBufferRenderer) << "Damage bypass" << output()->name
+                << "sources" << renderer->sourceCount() << "load" << int(mode)
+                << "staged" << hasExtraState() << "layer" << layer;
+        }
     }
     if (renderer == bufferRenderer())
         m_retryLayerComposite = false;
@@ -1561,6 +1615,13 @@ WBufferRenderer *OutputHelper::afterRender()
         return bufferRenderer();
     }
 
+    // A cursor plane can be rejected late (including during a capture lock).
+    // Never paint it over a partially reconstructed primary. Discard the
+    // candidate and retry with a fresh base before adding the second source.
+    if (bufferRenderer()->state.candidate) {
+        m_retryLayerComposite = true;
+        return abortComposite(bufferRenderer());
+    }
     return compositeLayers(needsCompositeLayers, forceShadowRender);
 }
 
@@ -1739,7 +1800,11 @@ bool OutputHelper::commit(WBufferRenderer *buffer)
     setBuffer(buffer->currentBuffer());
 
     if (m_lastCommitBuffer == buffer) {
-        if (pixman_region32_not_empty(&buffer->damageRing()->current)) {
+        if (buffer->state.candidate) {
+            WPixmanRegion region;
+            if (WTools::toPixmanRegion(buffer->state.commitDamage, region))
+                setDamage(region);
+        } else if (pixman_region32_not_empty(&buffer->damageRing()->current)) {
             setDamage(&buffer->damageRing()->current);
         }
     }
@@ -1764,6 +1829,7 @@ bool OutputHelper::commit(WBufferRenderer *buffer)
     if (accepted && source && frameCurrent()) {
         m_lastCommitBuffer = source;
         m_softwareCursorLocked = softwareCursorLocked;
+        source->confirmCommit();
         if (bufferRenderer()->m_mirrorSource && !bufferRenderer()->mirrorReady()) {
             // A failed copy doesn't invalidate the primary, but the consumer
             // cannot make progress by redrawing itself. Retry the producer.
@@ -3237,7 +3303,8 @@ void WOutputRenderWindowPrivate::doRender(wlr_output *needsFrameOutput,
         // submission can leave the device usable but every candidate invalid.
         if (rhiBased) {
             const auto result = rc()->endFrameChecked();
-            if (result != QRhi::FrameOpSuccess || rc()->rhi()->isDeviceLost())
+            if (result != QRhi::FrameOpSuccess || rc()->rhi()->isDeviceLost()
+                || WSGBatchRenderer::failDamageStage("submit"))
                 frameFailed = true;
         }
 
@@ -3251,7 +3318,8 @@ void WOutputRenderWindowPrivate::doRender(wlr_output *needsFrameOutput,
         if (doCommit && !frameFailed) {
             committedOutputs.reserve(needsCommit.size());
             for (const auto &i : std::as_const(needsCommit)) {
-                const bool ready = i.first->frameCurrent() && (!i.second || sourcesReady(i.first));
+                const bool ready = i.first->frameCurrent() && (!i.second || (sourcesReady(i.first)
+                    && (!i.second->currentBuffer() || i.second->confirmContent())));
                 bool retry = true;
                 // Explicit render(viewport, true) is used for state-only output
                 // transactions. It must not be suppressed merely because the
@@ -3284,7 +3352,7 @@ void WOutputRenderWindowPrivate::doRender(wlr_output *needsFrameOutput,
         } else {
             for (const auto &i : std::as_const(needsCommit)) {
                 if (i.second && i.second->currentBuffer())
-                    i.second->endRender(!frameFailed && i.first->frameCurrent());
+                    i.second->endRender(!frameFailed && i.first->frameCurrent() && i.second->confirmContent());
                 i.first->resetState();
             }
         }
@@ -3456,6 +3524,8 @@ void WOutputRenderWindowPrivate::doRenderVulkanFrame(wlr_output *needsFrameOutpu
     // Qt must close every successfully begun frame, even on a sync error.
     // Otherwise subsequent frames and QRhi cleanup run with a recording open.
     const auto endResult = rc()->endFrameChecked();
+    if (WSGBatchRenderer::failDamageStage("submit"))
+        frameFailed = true;
     const bool vulkanFrameSubmitted = endResult == QRhi::FrameOpSuccess;
     bool vulkanFrameCompleted = flushed && vulkanFrameSubmitted;
     if (!vulkanFrameSubmitted) {
@@ -3498,6 +3568,7 @@ void WOutputRenderWindowPrivate::doRenderVulkanFrame(wlr_output *needsFrameOutpu
         // The scanout timeline is not visible to a capture client or to CPU
         // readback. Only frames with one of these consumers need the wait.
         bool asyncEligible = fenceValid && doCommit && !frameFailed && !captureNeedsCompletion
+            && WSGBatchRenderer::damageMode() != WSGBatchRenderer::DamageMode::Verify
             && asyncCommitState != AsyncCommitState::Disabled
             && !needsCommit.isEmpty();
 
@@ -3651,7 +3722,8 @@ void WOutputRenderWindowPrivate::doRenderVulkanFrame(wlr_output *needsFrameOutpu
         committedOutputs.reserve(needsCommit.size());
         for (const auto &i : std::as_const(needsCommit)) {
             auto *output = i.first->WOutputHelper::output();
-            const bool ready = allowCommit && output && i.first->frameCurrent() && (!i.second || sourcesReady(i.first));
+            const bool ready = allowCommit && output && i.first->frameCurrent() && (!i.second || (sourcesReady(i.first)
+                && (!i.second->currentBuffer() || i.second->confirmContent())));
             bool retry = allowCommit;
             if (ready && (forceRender || Q_UNLIKELY(!i.first->framePending()))) {
                 const quint32 sequenceBefore = output->handle()->commit_seq;
@@ -3692,7 +3764,7 @@ void WOutputRenderWindowPrivate::doRenderVulkanFrame(wlr_output *needsFrameOutpu
         // Offscreen frames still have to unlock their swapchain buffers.
         for (const auto &i : std::as_const(needsCommit)) {
             if (i.second && i.second->currentBuffer())
-                i.second->endRender(i.first->frameCurrent());
+                i.second->endRender(i.first->frameCurrent() && i.second->confirmContent());
             i.first->resetState();
         }
         clearPresentationFeedback();
@@ -3777,17 +3849,22 @@ WOutputRenderWindow::WOutputRenderWindow(QObject *parent)
     contentItem()->setFlag(QQuickItem::ItemIsFocusScope);
     contentItem()->setFocus(true);
 
+    // Treeland composes a 2D scene in painter order. Disabling Qt Quick's 2D
+    // depth buffer removes the full-screen depth/stencil clear from every
+    // partial pass and avoids allocating a depth attachment unless a clip
+    // actually needs stencil. Stencil clips still get a depth-stencil target
+    // from Renderer::needsDepthStencil().
+    QQuickGraphicsConfiguration graphicsConfig = graphicsConfiguration();
+    graphicsConfig.setDepthBufferFor2D(false);
     // Keep the QRhi pipeline cache between compositor runs. Qt stores it in
     // the application cache directory and validates the QRhi/backend/driver/
     // device/UUID header before feeding it to the Vulkan driver, so a stale
     // cache after a Qt or driver update is ignored. Set this before
     // initRCWithRhi() creates the QRhi. The GLES2 backend keeps its previous
     // configuration untouched.
-    if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan) {
-        QQuickGraphicsConfiguration graphicsConfig = graphicsConfiguration();
+    if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan)
         graphicsConfig.setAutomaticPipelineCache(true);
-        setGraphicsConfiguration(graphicsConfig);
-    }
+    setGraphicsConfiguration(graphicsConfig);
 
     qGuiApp->installEventFilter(this);
 }

@@ -216,6 +216,8 @@ WRenderBufferBlitter::WRenderBufferBlitter(QQuickItem *parent)
     , WObject(*new WRenderBufferBlitterPrivate(this))
 {
     setFlag(ItemHasContents);
+    connect(this, &WRenderBufferBlitter::boundedContentChanged, this, &QQuickItem::update);
+    connect(this, &WRenderBufferBlitter::offscreenChanged, this, &QQuickItem::update);
     W_D(WRenderBufferBlitter);
     d->init();
     s_liveCount.fetchAndAddRelaxed(1);
@@ -266,6 +268,7 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
 
     auto node = static_cast<WRenderBufferNode*>(oldNode);
     if (Q_LIKELY(node)) {
+        node->setBoundedContent(m_boundedContent && offscreen());
         node->resize(size());
         return node;
     }
@@ -278,6 +281,7 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
     }
 
     node->setContentItem(d->container);
+    node->setBoundedContent(m_boundedContent && offscreen());
     node->setTextureChangedCallback(onTextureChanged, d);
     node->resize(size());
     onTextureChanged(node, d);

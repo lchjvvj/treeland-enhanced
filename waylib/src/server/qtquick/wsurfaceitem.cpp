@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "wsurfaceitem.h"
+#include "wsgdamageframe_p.h"
 #include "wtools.h"
 
 #include "wcursor.h"
@@ -24,6 +25,7 @@
 
 #include <QPointer>
 #include <QQueue>
+#include <QScopedValueRollback>
 #include <QQuickWindow>
 #include <QSGImageNode>
 #include <QSGRenderNode>
@@ -242,6 +244,9 @@ public:
     void init() {
         W_Q(WSurfaceItemContent);
 
+        // Pending texels are meaningful only within one surface's history.
+        bufferDamage = {};
+        fullUpdate = true;
         importRetries = 0;
         QObject::connect(surface, &WSurface::beforeDestroy, q, [this] {
             invalidate();
@@ -269,6 +274,8 @@ public:
         W_Q(WSurfaceItemContent);
         updateSurfaceState();
         if (state & WLR_SURFACE_STATE_BUFFER) {
+            if (!fullUpdate && WSGBatchRenderer::damageMode() != WSGBatchRenderer::DamageMode::Off)
+                accumulateDamage();
             assignBuffer(surface->buffer());
         } else if (auto *renderWindow = q->outputRenderWindow();
                    renderWindow && usesVulkanRhi(renderWindow)
@@ -337,12 +344,67 @@ public:
         // A viewport-only commit can select different texels without a
         // buffer attach, resize or buffer damage. Sync the image node too.
         if (sourceChanged || (offsetChanged && !ignoreBufferOffset)) {
+            fullUpdate = true;
             if (live)
                 q->update();
         }
 
         const auto s = surface->size();
         q->setImplicitSize(s.width(), s.height());
+    }
+
+    void accumulateDamage()
+    {
+        const auto *handle = surface->handle();
+        const auto &s = handle->current;
+        if (!surface->buffer() || s.transform != WL_OUTPUT_TRANSFORM_NORMAL
+            || QSize(s.buffer_width, s.buffer_height) != textureSize
+            || !pixman_region32_not_empty(&handle->buffer_damage)
+            || pixman_region32_n_rects(&handle->buffer_damage) > WSGBatchRenderer::DamageHistory::MaxRects) {
+            fullUpdate = true;
+            return;
+        }
+        bufferDamage += WTools::fromPixmanRegion(&handle->buffer_damage);
+        if (bufferDamage.rectCount() > WSGBatchRenderer::DamageHistory::MaxRects)
+            fullUpdate = true;
+    }
+
+    void updateImage(QSGImageNode *node, QSGTexture *texture, const QRectF &target,
+                     QSGTexture::Filtering filtering)
+    {
+        using namespace WSGBatchRenderer;
+        ImageUpdate update{node, {}};
+        if (damageMode() != DamageMode::Off && live && !fullUpdate && !bufferDamage.isEmpty()
+            && node->rect() == target && node->sourceRect() == bufferSourceBox
+            && bufferSourceBox.isValid() && node->filtering() == filtering
+            && node->textureCoordinatesTransform() == QSGImageNode::NoTransform
+            && node->mipmapFiltering() == QSGTexture::None && !texture->isAtlasTexture()
+            && textureSize == texture->textureSize() && textureAlpha == texture->hasAlphaChannel()) {
+            // buffer_damage is already in raw texels. Expand before clipping
+            // the source box so a neighbour just outside it can still contribute.
+            const qreal pad = filtering == QSGTexture::Linear ? 1 : 0;
+            QTransform uv;
+            uv.translate(target.x(), target.y());
+            uv.scale(target.width() / bufferSourceBox.width(), target.height() / bufferSourceBox.height());
+            uv.translate(-bufferSourceBox.x(), -bufferSourceBox.y());
+            for (const auto &rect : std::as_const(bufferDamage)) {
+                const auto clipped = QRectF(rect).adjusted(-pad, -pad, pad, pad) & bufferSourceBox;
+                if (!clipped.isEmpty())
+                    update.local.append(uv.mapRect(clipped));
+            }
+        }
+        {
+            QScopedValueRollback<const ImageUpdate *> scope(
+                ImageUpdate::current, update.local.isEmpty() ? nullptr : &update);
+            node->setTexture(texture);
+        }
+        node->setSourceRect(bufferSourceBox);
+        node->setRect(target);
+        node->setFiltering(filtering);
+        bufferDamage = {};
+        fullUpdate = !live;
+        textureSize = texture->textureSize();
+        textureAlpha = texture->hasAlphaChannel();
     }
 
     void assignBuffer(wlr_buffer *newBuffer) {
@@ -383,6 +445,10 @@ public:
     W_DECLARE_PUBLIC(WSurfaceItemContent)
     QPointer<WSurface> surface;
     QRectF bufferSourceBox;
+    QRegion bufferDamage;
+    QSize textureSize;
+    bool fullUpdate = true;
+    bool textureAlpha = false;
     int importRetries = 0;
     QPoint bufferOffset;
     qreal devicePixelRatio = 1.0;
@@ -533,6 +599,7 @@ void WSurfaceItemContent::setLive(bool live)
     if (d->live == live)
         return;
     d->live = live;
+    d->fullUpdate = true;
     if (live && d->surface && isComponentComplete()) {
         d->assignBuffer(d->surface->buffer());
         d->updateSurfaceState();
@@ -593,7 +660,7 @@ qreal WSurfaceItemContent::alphaModifier() const
     return d->alphaModifier;
 }
 
-class Q_DECL_HIDDEN WSGRenderFootprintNode: public QSGRenderNode
+class Q_DECL_HIDDEN WSGRenderFootprintNode: public WSGBatchRenderer::SurfaceMarker
 {
 public:
     WSGRenderFootprintNode(WSurfaceItemContent *owner)
@@ -647,6 +714,7 @@ QSGNode *WSurfaceItemContent::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeD
     const bool imported = tp->window()->rhi() ? tp->hasTexture() : tp->texture() != nullptr;
     if (Q_UNLIKELY(owner && (!imported || tp->wlrBuffer() != owner
                              || (client && tp->qwTexture() != expected)))) {
+        d->fullUpdate = true;
         d->feedbackCallbackActive = false;
         tp->clearSurfaceContent();
         if (d->importRetries < 3) {
@@ -680,10 +748,15 @@ QSGNode *WSurfaceItemContent::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeD
     auto texture = tp->texture();
     const QRectF targetGeometry(d->ignoreBufferOffset ? QPointF() : d->bufferOffset, size());
     const auto filtering = smooth() ? QSGTexture::Linear : QSGTexture::Nearest;
-    node->setTexture(texture);
-    node->setSourceRect(d->bufferSourceBox);
-    node->setRect(targetGeometry);
-    node->setFiltering(filtering);
+    if (vulkanRhi || (WSGBatchRenderer::damageMode() != WSGBatchRenderer::DamageMode::Off
+                      && QQuickWindow::graphicsApi() == QSGRendererInterface::OpenGL)) {
+        d->updateImage(node, texture, targetGeometry, filtering);
+    } else {
+        node->setTexture(texture);
+        node->setSourceRect(d->bufferSourceBox);
+        node->setRect(targetGeometry);
+        node->setFiltering(filtering);
+    }
     if (!vulkanRhi)
         return node;
 
@@ -1881,6 +1954,8 @@ bool WSurfaceItem::setShellSurface(WToplevelSurface *surface)
 
 void WSurfaceItemContentPrivate::cleanTextureProvider()
 {
+    fullUpdate = true;
+    bufferDamage = {};
     if (textureProvider) {
         feedbackCallbackActive = false;
         textureProvider->clearSurfaceContent();

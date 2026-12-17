@@ -30,6 +30,15 @@ struct viewporter_server_state {
  * invoke_on_server_thread() and fills *data with the viewport state. */
 void viewporter_read_server_state(void *data);
 
+struct viewporter_pixel {
+	int visible;
+	uint32_t rgb;
+	uint32_t second_rgb;
+};
+void viewporter_read_pixel(void *data);
+void viewporter_set_live(void *data);
+void viewporter_redraw(void *data);
+
 #ifdef __cplusplus
 }
 #endif

@@ -182,6 +182,7 @@ set(SOURCES
     qtquick/private/wbufferrenderer.cpp
     qtquick/private/wrenderbuffernode.cpp
     qtquick/scenegraph/wsgbatchrenderer.cpp
+    qtquick/scenegraph/wsgdamage.cpp
     qtquick/scenegraph/wsgrhivisualizer.cpp
     qtquick/scenegraph/wsgcontext.cpp
 
@@ -391,6 +392,7 @@ set(PRIVATE_HEADERS
     qtquick/private/wsurfaceitem_p.h
     qtquick/scenegraph/wsgbatchrenderer_p.h
     qtquick/scenegraph/wsgdamage_p.h
+    qtquick/scenegraph/wsgdamageframe_p.h
     qtquick/scenegraph/wsgdrawcallback_p.h
     qtquick/scenegraph/wsgrhivisualizer_p.h
     qtquick/scenegraph/wsgcontext_p.h
@@ -427,6 +429,14 @@ if(NOT DISABLE_XWAYLAND)
 endif()
 
 add_library(${TARGET} SHARED ${SOURCES})
+find_package(Qt6 REQUIRED COMPONENTS ShaderTools)
+qt_add_shaders(${TARGET} "waylib_damage_shaders"
+    PREFIX "/waylib"
+    BASE qtquick/scenegraph
+    FILES
+        qtquick/scenegraph/replace.vert
+        qtquick/scenegraph/replace.frag
+)
 target_compile_definitions(${TARGET} PUBLIC
     $<$<BOOL:${DISABLE_XWAYLAND}>:DISABLE_XWAYLAND>
 )

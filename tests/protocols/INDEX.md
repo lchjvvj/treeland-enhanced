@@ -99,7 +99,7 @@ xdg-shell 由共享 xdg-toplevel 夹具覆盖（多个 toplevel 测试复用）�
 | [wayland-single-pixel-buffer-v1](wayland-single-pixel-buffer-v1/README.md) | E | 映射 toplevel + 单像素缓冲，回读真实 `wlr_surface::current.buffer_width/height` == 1×1 |
 | [wayland-text-input-unstable-v1](wayland-text-input-unstable-v1/README.md) | E | 创建 text_input v1 + `activate`，回读真实 `WTextInputV1::activate` 信号被触发；fake input method commit 后断言空 preedit 被转发、丢焦点只发 `leave` |
 | [wayland-text-input-unstable-v3](wayland-text-input-unstable-v3/README.md) | E | 创建 text_input v3 + enable/commit，回读真实 `wlr_text_input_v3::current_enabled` == true；fake input method 流程断言空 preedit/done 早于 `leave`、已 disable 时不发状态更新；文本框先于输入法 enable 时输入法上线补发 `activate`，输入法重启后重新激活，丢焦点后不激活 |
-| [wayland-viewporter](wayland-viewporter/README.md) | E | 映射 toplevel + `set_destination(320,240)`，回读真实 `wlr_surface::current.viewport` dst 状态 |
+| [wayland-viewporter](wayland-viewporter/README.md) | V | 回读真实 dst、仅变更分数源框、分区更新和冻结恢复；双 GPU 后端另验证纹理导入失败后首帧像素 |
 | [wayland-xdg-activation-v1](wayland-xdg-activation-v1/README.md) | E | `get_activation_token` + `activate`，回读真实 `ActivationManagerInterfaceV1::activateRequested` 信号的 disposition == Attention |
 | [wayland-xdg-decoration-unstable-v1](wayland-xdg-decoration-unstable-v1/README.md) | E | 映射 toplevel + `set_mode`，回读 Client / Server；软件后端 SSD 的有效圆角为 0、客户区无圆角 input mask；切换 full proxy 不禁止请求的缩略图圆角，代理继承标题栏配置且仅在实际半径变化时通知 |
 | [wayland-xdg-dialog-v1](wayland-xdg-dialog-v1/README.md) | E | 回读真实 `SurfaceWrapper::modal()`，验证显示桌面期间未映射模态框的父窗口激活、焦点恢复与重入 |
@@ -166,10 +166,10 @@ request stub 算作 request 覆盖；生成的 client-protocol 文件本身不�
 ### 标准 wayland-protocols 覆盖
 
 以下 26 个标准 wayland-protocols（wayland-protocols 1.49.0-1）测试中，按最高证据层级统计，
-24 个为 **E 级**，1 个为 **V 级**，1 个为 **I / P 级**（keyboard-shortcuts-inhibit
+23 个为 **E 级**，2 个为 **V 级**，1 个为 **I / P 级**（keyboard-shortcuts-inhibit
 验证生产 seat focus 到 `active` event 的链路）。
 
-**E 级测试（24 个）**——验证真实生产对象状态：
+**E 级测试（23 个）**——验证真实生产对象状态：
 
 | 协议 | E 级回读的生产对象 |
 | --- | --- |
@@ -190,7 +190,6 @@ request stub 算作 request 覆盖；生成的 client-protocol 文件本身不�
 | `single-pixel-buffer-v1` | `wlr_surface::current.buffer_width/height` == 1×1 |
 | `text-input-unstable-v1` | `WTextInputV1::activate` 信号被触发；空 preedit 被转发；丢焦点只发 `leave` |
 | `text-input-unstable-v3` | `wlr_text_input_v3::current_enabled` == true；空 preedit/done 早于 `leave`；已 disable 时不发 preedit；输入法晚于文本框上线补发 `activate`，输入法重启后重新激活，键盘焦点已在其他客户端时不激活 |
-| `viewporter` | `wlr_surface::current.viewport` dst 状态 |
 | `xdg-activation-v1` | `ActivationManagerInterfaceV1::activateRequested` 的 disposition == Attention |
 | `xdg-decoration-unstable-v1` | `WXdgDecorationManager::modeBySurface` 返回 Client / Server；软件后端真实 `SurfaceWrapper::frameGeometry().radius()` 为 0、客户区无圆角 input mask；真实代理的 fullProxy 切换保留圆角开关、标题栏配置与半径通知去重 |
 | `xdg-dialog-v1` | `SurfaceWrapper::modal()` 由 false 翻转为 true |
@@ -198,9 +197,10 @@ request stub 算作 request 覆盖；生成的 client-protocol 文件本身不�
 | `xdg-output-unstable-v1` | `WOutput::position()`/`effectiveSize()` 与客户端事件一致 |
 | `xdg-toplevel-tag-v1` | `WXdgToplevelSurface::tag()` 等于客户端设置值 |
 
-**V 级测试（1 个）**：
+**V 级测试（2 个）**：
 
 - `ext-image-copy-capture-v1`：双会话 SHM 像素及暂停恢复。
+- `viewporter`：回读 `wlr_surface::current.viewport` 的目标尺寸，检查仅改变分数源框、导入重试和暂停恢复时的实际输出颜色。
 
 `cursor-shape`/`relative-pointer`/`pointer-constraints` 三个 E 级测试需要 seat 指针能力，
 在 setup 中通过创建真实 `WInputDevice::Type::Pointer` 设备注入。

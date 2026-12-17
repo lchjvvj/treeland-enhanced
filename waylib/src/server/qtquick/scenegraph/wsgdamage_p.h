@@ -15,6 +15,31 @@
 QT_BEGIN_NAMESPACE
 namespace WSGBatchRenderer {
 
+enum class DamageMode { Off, Commit, On, Verify };
+
+inline DamageMode damageMode()
+{
+    static const auto mode = [] {
+        const auto value = qgetenv("WAYLIB_DAMAGE");
+        if (value == "commit")
+            return DamageMode::Commit;
+        if (value.isNull() || value == "on")
+            return DamageMode::On;
+        if (value == "verify")
+            return DamageMode::Verify;
+        return DamageMode::Off;
+    }();
+    return mode;
+}
+
+// One-shot fault sites for nested debug tests, disabled in off mode.
+// Native resource release and frame finalization must still run normally.
+#ifdef QT_DEBUG
+bool failDamageStage(const char *stage);
+#else
+inline bool failDamageStage(const char *) { return false; }
+#endif
+
 // All regions except those passed to QRhi are in top-left buffer coordinates.
 // The imported GLES framebuffer is upside down relative to a Qt texture.
 struct PixelMap
@@ -126,10 +151,179 @@ struct BackdropMap
     QRectF localSample() const { return sample.translated(-copy.topLeft()); }
 };
 
+// Version zero means unknown, never "the image before the first update".
+// A query does not consume anything; even overlapping updates survive a failed
+// or delayed commit. Repairing an old buffer does not publish a new delta.
+class DamageHistory
+{
+public:
+    static constexpr int MaxEntries = 32;
+    static constexpr int MaxRects = 128;
+
+    void reset(QSize size)
+    {
+        m_frame = QRect(QPoint(), size);
+        m_deltas.clear();
+        m_committed = 0;
+        ++m_version;
+    }
+
+    void publish(QRegion delta)
+    {
+        delta &= m_frame;
+        if (delta.isEmpty())
+            return;
+        if (delta.rectCount() > MaxRects)
+            delta = delta.boundingRect();
+        if (m_deltas.size() == MaxEntries)
+            m_deltas.removeFirst();
+        m_deltas.append(std::move(delta));
+        ++m_version;
+    }
+
+    QRegion since(quint64 version) const
+    {
+        if (!version || version > m_version || m_version - version > quint64(m_deltas.size()))
+            return m_frame;
+        QRegion result;
+        for (qsizetype i = m_deltas.size() - (m_version - version); i < m_deltas.size(); ++i) {
+            result += m_deltas.at(i);
+            if (result.rectCount() > MaxRects)
+                result = result.boundingRect();
+        }
+        return result;
+    }
+
+    quint64 version() const { return m_version; }
+    quint64 committed() const { return m_committed; }
+    QRegion pending() const { return since(m_committed); }
+    void accept(quint64 version)
+    {
+        if (version > m_committed && version <= m_version)
+            m_committed = version;
+    }
+
+private:
+    QRect m_frame;
+    QList<QRegion> m_deltas;
+    quint64 m_version = 0;
+    quint64 m_committed = 0;
+};
+
+enum class DrawPlan { FullClear, PartialReplace, NoDraw };
+
+// Shared by the canvas and its inline passes, including when tracking is off.
+// The inline renderer must propagate failure without inheriting any scissors.
 struct PassStatus
 {
     bool valid = true;
+    bool reference = false;
+    int stencilDraws = 0;
+    DrawPlan plan = DrawPlan::FullClear;
+
+    bool partial() const { return plan == DrawPlan::PartialReplace; }
 };
+
+inline qint64 pixelCount(const QRegion &region)
+{
+    qint64 count = 0;
+    for (const QRect &r : region)
+        count += qint64(r.width()) * r.height();
+    return count;
+}
+
+// Estimates are expressed in shaded pixels, not GPU timings. A full pass
+// gets a fast clear; a partial pass must load the attachment and draw a
+// replacement quad for each scissor. Learn the repeat cost from this target,
+// not from the last screen to use the shared batch renderer.
+struct DamageCost
+{
+    int drawsPerRect = 0;
+    int stencilDraws = 0;
+    bool partial = false;
+
+    void observe(int draws, int stencil, int rects, DrawPlan plan)
+    {
+        if (plan == DrawPlan::NoDraw)
+            return;
+        partial = plan == DrawPlan::PartialReplace;
+        const int sample = (draws + rects - 1) / rects;
+        drawsPerRect = drawsPerRect ? (3 * drawsPerRect + sample + 2) / 4 : sample;
+        stencilDraws = stencil;
+    }
+};
+
+struct PassCost
+{
+    int drawPixels;
+    int loadDivisor;
+};
+inline constexpr PassCost GlesPassCost{256, 8};
+inline constexpr PassCost VulkanPassCost{128, 16};
+
+inline DrawPlan planDamage(QRegion &writes, QSize size, bool preserve, int batches,
+                           const DamageCost &cost = {}, PassCost pass = GlesPassCost,
+                           qint64 reads = 0, qint64 planningUsec = 0,
+                           const QRect &geometry = {})
+{
+    const QRect frame(QPoint(), size);
+    if (preserve && writes.isEmpty())
+        return DrawPlan::NoDraw;
+    const qint64 area = qint64(size.width()) * size.height();
+    if (preserve && planningUsec < 1000 && writes.rectCount() <= DamageHistory::MaxRects
+        && pixelCount(writes) < area) {
+        const int repeats = cost.drawsPerRect ? cost.drawsPerRect : batches;
+        const qint64 drawCost = pass.drawPixels * qint64(1 + repeats);
+        // Stencil generation and backdrop copies happen once in either plan.
+        // Require a margin over this common work before switching to partial.
+        const qint64 common = reads * 2 + cost.stencilDraws * qint64(256);
+        const qint64 load = area / pass.loadDivisor;
+        const qint64 margin = (area + common) / (cost.partial ? 32 : 16);
+        qint64 best = area - load - margin;
+        QRegion choice;
+        const auto consider = [&](const QRegion &region) {
+            if (region.rectCount() > 8)
+                return;
+            qint64 score = pixelCount(region) + drawCost * region.rectCount();
+            // With no wallpaper a whole-window update can cover *all*
+            // geometry, despite occupying a small fraction of the output.
+            // No fragment shading is saved in that case: compare LOAD and
+            // replacement against a fast clear, not a full-screen draw.
+            // Dragging the only window commonly leaves a stepped union
+            // of old and new positions. A bounding box spanning two dirty
+            // corners, by contrast, does not imply full coverage.
+            if (!geometry.isEmpty() && region.boundingRect().contains(geometry)
+                && (region.rectCount() == 1 || (QRegion(geometry) - region).isEmpty()))
+                score += area * 3 / 4;
+            if (score < best) {
+                choice = region;
+                best = score;
+            }
+        };
+        consider(writes);
+        const auto box = writes.boundingRect();
+        if (writes.rectCount() > 2) {
+            // Two sparse clusters (e.g. old and new window position). Split
+            // on both axes; canonicalize before use to avoid double blending.
+            for (bool vertical : {false, true}) {
+                QRect a, b;
+                for (const QRect &rect : std::as_const(writes)) {
+                    const bool first = vertical ? rect.center().y() <= box.center().y()
+                                                : rect.center().x() <= box.center().x();
+                    (first ? a : b) |= rect;
+                }
+                consider(QRegion(a) + b);
+            }
+        }
+        consider(box);
+        if (!choice.isEmpty()) {
+            writes = choice;
+            return DrawPlan::PartialReplace;
+        }
+    }
+    writes = frame;
+    return DrawPlan::FullClear;
+}
 
 } // namespace WSGBatchRenderer
 QT_END_NAMESPACE

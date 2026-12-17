@@ -31,6 +31,8 @@ public:
     RenderingFlags flags() const override;
 
     void resize(const QSizeF &size);
+    bool boundedContent() const { return m_boundedContent; }
+    void setBoundedContent(bool bounded) { m_boundedContent = bounded; }
     void setContentItem(QQuickItem *item);
     bool contentHasClip() const;
 
@@ -53,6 +55,7 @@ protected:
     QPointer<QQuickItem> m_content;
     QSizeF m_size;
     QRectF m_rect;
+    bool m_boundedContent = false;
     QScopedPointer<QSGTexture> m_texture;
     TextureChangedNotifer m_renderCallback = nullptr;
     void *m_callbackData = nullptr;

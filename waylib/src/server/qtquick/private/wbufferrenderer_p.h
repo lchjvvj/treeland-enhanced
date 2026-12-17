@@ -26,6 +26,8 @@ class QSGPlainTexture;
 class QSGRenderContext;
 namespace WSGBatchRenderer {
 class Renderer;
+struct DamageTarget;
+struct DamageFrame;
 }
 QT_END_NAMESPACE
 
@@ -56,6 +58,7 @@ public:
         DontTestSwapchain = 2,
         RedirectOpenGLContextDefaultFrameBufferObject = 4,
         UseCursorFormats = 8,
+        TrackDamage = 16,
     };
     Q_DECLARE_FLAGS(RenderFlags, RenderFlag)
 
@@ -152,8 +155,12 @@ private:
     void publishOutput(WBufferRenderer *final);
     bool mirrorReady() const;
     void invalidateOutput();
+    void addOutputDamage(const QRegion &damage);
     void retireSwapchain(wlr_swapchain *swapchain, bool defer);
     void cleanupRetiredResources(bool force = false);
+    bool confirmContent();
+    void confirmCommit();
+    void invalidateDamage();
 
     inline bool isRootItem(const QQuickItem *source) const {
         return nullptr == source;
@@ -168,6 +175,7 @@ private:
     WRenderHelper *m_renderHelper = nullptr;
     WPointer<wlr_buffer> m_lastBuffer;
     QList<wlr_swapchain *> m_retiredSwapchains;
+    std::unique_ptr<WSGBatchRenderer::DamageTarget> m_damageTarget;
 
     struct RenderState {
         RenderFlags flags;
@@ -192,6 +200,12 @@ private:
         bool vulkanBackdropActive = false;
         bool renderBufferReleasedForCache = false;
         QRegion dirty;
+        QRegion commitDamage;
+        QRegion mirrorDamage;
+        std::unique_ptr<WSGBatchRenderer::DamageFrame> verification;
+        quint64 priorVersion = 0;
+        quint64 candidate = 0;
+        bool hasAlpha = true;
     } state;
 
     QPointer<WOutput> m_output;

@@ -82,6 +82,8 @@ public:
         QQuickRenderTarget rt() const;
         wlr_buffer *buffer() const;
         bool colorPreserved() const;
+        quint64 takeContentVersion();
+        void setContentVersion(quint64 version);
 
     private:
         friend class WRenderHelper;

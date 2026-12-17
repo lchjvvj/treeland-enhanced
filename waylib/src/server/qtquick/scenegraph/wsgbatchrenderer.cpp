@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "wsgbatchrenderer_p.h"
+#include "wsgdamageframe_p.h"
 #include "wrenderbuffernode_p.h"
 
 #include <qmath.h>
@@ -30,8 +31,20 @@
 
 // QSGNode friends QSGBatchRenderer::Renderer, not this fork.
 W_DECLARE_PRIVATE_MEMBER(WSG_QSGNode_m_subtreeRenderableCount, QSGNode, m_subtreeRenderableCount, int);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGNode_d_ptr, QSGNode, d_ptr, QScopedPointer<QSGNodePrivate>);
 
 QT_BEGIN_NAMESPACE
+
+namespace WSGBatchRenderer {
+quint8 wsgNodeMutabilityGroup(const QSGNode *node)
+{
+    // QSGNodePrivate::mutabilityGroup() is not exported from release Qt
+    // builds. Read its public bit-field through the private d_ptr pointer
+    // using the exact Qt 6.12 layout this translation unit builds against.
+    const auto &ptr = W_PRIVATE_MEMBER(*node, WSG_QSGNode_d_ptr{});
+    return ptr ? ptr->m_mutabilityGroup : 0;
+}
+} // namespace WSGBatchRenderer
 
 // QSGSamplerDescription helpers live in Qt's qsgtexture.cpp without
 // Q_QUICK_EXPORT, so they are not visible to this DSO.
@@ -1116,6 +1129,8 @@ Renderer::~Renderer()
 
 void Renderer::destroyGraphicsResources()
 {
+    if (m_damage)
+        m_damage->resetResources();
     // If this is from the dtor, then the shader manager and its already
     // prepared shaders will stay around for other renderers -> the cached data
     // in the rhi shaders have to be purged as it may refer to samplers we
@@ -1264,11 +1279,7 @@ void Renderer::unmap(Buffer *buffer, bool isIndexBuf)
             buffer->nonDynamicChangeCount += 1;
         } else {
             if (m_rhi->resourceLimit(QRhi::FramesInFlight) == 1) {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 1)
                 buffer->buf->fullDynamicBufferUpdateForCurrentFrame(buffer->data, buffer->size);
-#else
-                buffer->buf->fullDynamicBufferUpdateForCurrentFrame(buffer->data);
-#endif
             } else {
                 m_resourceUpdates->updateDynamicBuffer(buffer->buf, 0, buffer->size, buffer->data);
             }
@@ -1412,6 +1423,8 @@ void Renderer::nodeWasAdded(QSGNode *node, Node *shadowParent)
 
 void Renderer::nodeWasRemoved(Node *node)
 {
+    if (m_damage)
+        m_damage->removed(node);
     // Prefix traversal as removeBatchRootFromParent below removes nodes
     // in a bottom-up manner. Note that we *cannot* use SHADOWNODE_TRAVERSE
     // here, because we delete 'child' (when recursed, down below), so we'd
@@ -1572,6 +1585,8 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
     }
 
     shadowNode->dirtyState |= state;
+    if (m_damage && !(state & QSGNode::DirtyNodeRemoved))
+        m_damage->changed(shadowNode, state);
 
     if (state & QSGNode::DirtyMatrix && !shadowNode->isBatchRoot) {
         Q_ASSERT(node->type() == QSGNode::TransformNodeType);
@@ -2384,7 +2399,11 @@ void Renderer::uploadBatch(Batch *b)
             void *iBasePtr = &iOffset16;
             if (m_uint32IndexForRhi)
                 iBasePtr = &iOffset32;
+            const qsizetype indexStart = (indexData - b->ibo.data) / mergedIndexElemSize();
             uploadMergedElement(e, b->positionAttribute, &vertexData, &zData, &indexData, iBasePtr, &indicesInSet);
+            const qsizetype indexEnd = (indexData - b->ibo.data) / mergedIndexElemSize();
+            e->mergedIndexStart = quint32(indexStart);
+            e->mergedIndexCount = quint32(indexEnd - indexStart);
             e = e->nextInBatch;
         }
         b->drawSets.last().indexCount = indicesInSet;
@@ -2491,7 +2510,8 @@ void Renderer::uploadBatch(Batch *b)
 
     unmap(&b->vbo);
     unmap(&b->ibo, true);
-    if (!b->vbo.buf || (ibufferSize && !b->ibo.buf)) {
+    if (!b->vbo.buf || (ibufferSize && !b->ibo.buf)
+        || (m_damageFrame && failDamageStage("upload"))) {
         // Do not cache an incomplete upload. The retry may have no new
         // geometry change to set needsUpload again.
         passStatus().valid = false;
@@ -2509,7 +2529,8 @@ void Renderer::uploadBatch(Batch *b)
 
 void Renderer::applyClipStateToGraphicsState()
 {
-    m_gstate.usesScissor = (m_currentClipState.type & ClipState::ScissorClip);
+    m_gstate.usesScissor = (m_currentClipState.type & ClipState::ScissorClip)
+        || (m_damageFrame && m_damageFrame->partial());
     m_gstate.stencilTest = (m_currentClipState.type & ClipState::StencilClip);
 }
 
@@ -2839,7 +2860,8 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
         if (!m_stencilClipCommon.fs.isValid())
             m_stencilClipCommon.fs = QSGMaterialShaderPrivate::loadShader(QLatin1String(":/qt-project.org/scenegraph/shaders_ng/stencilclip.frag.qsb"));
 
-        if (clear && !m_stencilClipCommon.clearPs)
+        if (clear && !m_stencilClipCommon.clearPs
+            && !(m_damageFrame && failDamageStage("stencil-clear")))
             m_stencilClipCommon.clearPs = buildStencilPipeline(batch, StencilOp::Clear);
 
         if (deep && !m_stencilClipCommon.compactPs)
@@ -2853,7 +2875,8 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
 
         if ((clear && !m_stencilClipCommon.clearPs) || (deep && !m_stencilClipCommon.compactPs)
             || !m_stencilClipCommon.replacePs
-            || !m_stencilClipCommon.incrPs) {
+            || !m_stencilClipCommon.incrPs || (m_inlineOwner && failDamageStage("inline-stencil"))
+            || (m_damageFrame && failDamageStage("stencil"))) {
             passStatus().valid = false;
             return;
         }
@@ -2895,6 +2918,9 @@ void Renderer::enqueueStencilDraw(const Batch *batch)
     QRhiCommandBuffer *cb = renderTarget().cb;
     const int count = batch->stencilClipState.drawCalls.size();
     const bool clear = batch->stencilClipState.clearBeforeDraw;
+    auto &status = passStatus();
+    if (!status.reference)
+        status.stencilDraws += count + int(clear);
     if (clear)
         resetStencilMask(batch, StencilOp::Clear);
     for (int i = 0; i < count; ++i) {
@@ -2907,6 +2933,8 @@ void Renderer::enqueueStencilDraw(const Batch *batch)
         } else if (i == 1 || drawCall.compactBeforeDraw) {
             if (drawCall.compactBeforeDraw) {
                 resetStencilMask(batch, StencilOp::Compact);
+                if (!status.reference)
+                    ++status.stencilDraws;
             }
             cb->setGraphicsPipeline(m_stencilClipCommon.incrPs);
             cb->setViewport(m_pstate.viewport);
@@ -3016,9 +3044,7 @@ bool Renderer::ensurePipelineState(Element *e, const ShaderManager::Shader *sms,
     ps->setFlags(flags);
     ps->setTopology(qsg_topology(m_gstate.drawMode, m_rhi));
     ps->setCullMode(m_gstate.cullMode);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 2)
     ps->setFrontFace(invertFrontFace() ? QRhiGraphicsPipeline::CW : QRhiGraphicsPipeline::CCW);
-#endif
     ps->setPolygonMode(m_gstate.polygonMode);
     ps->setMultiViewCount(m_gstate.multiViewCount);
 
@@ -3612,10 +3638,24 @@ void Renderer::checkLineWidth(QSGGeometry *g)
     }
 }
 
+static QRect batchClip(const Batch *batch, const DamageFrame &frame)
+{
+    QRect clip = frame.map.viewport.intersected(QRect(QPoint(), frame.map.size));
+    if (batch->clipState.type & ClipState::ScissorClip) {
+        const auto s = batch->clipState.scissor.scissor();
+        clip &= frame.map.scissor({s[0], s[1], s[2], s[3]});
+    }
+    return clip;
+}
+
 void Renderer::runNodeDrawCallbacks(const Batch *batch)
 {
+    if (m_damageFrame && (m_damageFrame->reference || m_damageFrame->partial()))
+        return; // Partial batches deliver once, after their last scissor.
     for (Element *e = batch->first; e; e = e->nextInBatch) {
         if (!e->drawCallbackNode)
+            continue;
+        if (m_damageFrame && !batchClip(batch, *m_damageFrame).intersects(m_damage->bounds(e, *m_damageFrame)))
             continue;
 
         const auto callback =
@@ -3636,12 +3676,15 @@ void Renderer::renderMergedBatch(PreparedRenderBatch *renderBatch, bool depthPos
     QSGGeometry *g = gn->geometry();
     checkLineWidth(g);
 
-    if (batch->clipState.type & ClipState::StencilClip)
+    if ((batch->clipState.type & ClipState::StencilClip)
+        && !(m_damageFrame && m_damageFrame->partial()))
         enqueueStencilDraw(batch);
 
     QRhiCommandBuffer *cb = renderTarget().cb;
     setGraphicsPipeline(cb, batch, e, depthPostPass);
 
+    if (m_damageFrame && !m_damageFrame->reference)
+        m_damageFrame->draws += batch->drawSets.size();
     for (int i = 0, ie = batch->drawSets.size(); i != ie; ++i) {
         const DrawSet &draw = batch->drawSets.at(i);
         const QRhiCommandBuffer::VertexInput vbufBindings[] = {
@@ -3848,7 +3891,8 @@ void Renderer::renderUnmergedBatch(PreparedRenderBatch *renderBatch, bool depthP
 
     Element *e = batch->first;
 
-    if (batch->clipState.type & ClipState::StencilClip)
+    if ((batch->clipState.type & ClipState::StencilClip)
+        && !(m_damageFrame && m_damageFrame->partial()))
         enqueueStencilDraw(batch);
 
     quint32 vOffset = 0;
@@ -3863,6 +3907,8 @@ void Renderer::renderUnmergedBatch(PreparedRenderBatch *renderBatch, bool depthP
         setGraphicsPipeline(cb, batch, e, depthPostPass);
 
         const QRhiCommandBuffer::VertexInput vbufBinding(batch->vbo.buf, vOffset);
+        if (m_damageFrame && !m_damageFrame->reference && (!g->indexCount() || batch->ibo.buf))
+            ++m_damageFrame->draws;
         if (g->indexCount()) {
             if (batch->ibo.buf) {
                 cb->setVertexInput(VERTEX_BUFFER_BINDING, 1, &vbufBinding,
@@ -3892,7 +3938,11 @@ void Renderer::setViewportAndScissors(QRhiCommandBuffer *cb, const Batch *batch)
         m_pstate.viewportSet = true;
         cb->setViewport(m_pstate.viewport);
     }
-    if (batch->clipState.type & ClipState::ScissorClip) {
+    if (m_damageFrame && m_damageFrame->partial()) {
+        const auto rect = m_damageFrame->currentScissor;
+        cb->setScissor({rect.x(), rect.y(), rect.width(), rect.height()});
+        m_pstate.scissorSet = true;
+    } else if (batch->clipState.type & ClipState::ScissorClip) {
         m_pstate.scissorSet = true;
         cb->setScissor(batch->clipState.scissor);
     } else {
@@ -3985,6 +4035,8 @@ PassStatus &Renderer::passStatus()
 {
     if (m_inlineOwner)
         return *m_inlineOwner;
+    if (m_damageFrame)
+        return *m_damageFrame;
     return m_untracked;
 }
 
@@ -3994,6 +4046,13 @@ void Renderer::render()
     // on this in odd cases.
     if (!renderTarget().rt)
         return;
+
+    if (m_damageFrame) {
+        if (!m_damage)
+            m_damage = std::make_unique<DamageTracker>(this);
+        m_damage->render(*m_damageFrame);
+        return;
+    }
 
     m_untracked = {};
     prepareRenderPass(&m_mainRenderPassContext);
@@ -4217,12 +4276,19 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
     m_gstate.multiViewCount = renderTarget().multiViewCount;
 
     auto &status = passStatus();
+    // Verify replays every prepared batch onto a cleared reference target.
+    // Partial preparation would leave out-of-damage batches absent from that
+    // full replay, so keep the complete prepared list in that debug mode.
+    const bool partialDamage = m_damageFrame && m_damageFrame->partial() && m_damage
+        && damageMode() != DamageMode::Verify;
     ctx->opaqueRenderBatches.clear();
     if (Q_LIKELY(renderOpaque)) {
         for (int i = 0, ie = m_opaqueBatches.size(); i != ie; ++i) {
             if (!status.valid)
                 break;
             Batch *b = m_opaqueBatches.at(i);
+            if (partialDamage && !batchIntersectsWrites(b, *m_damageFrame))
+                continue;
             PreparedRenderBatch renderBatch;
             bool ok;
             if (b->merged)
@@ -4257,6 +4323,9 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
             if (!status.valid)
                 break;
             Batch *b = m_alphaBatches.at(i);
+            if (partialDamage && !b->isRenderNode
+                && !batchIntersectsWrites(b, *m_damageFrame))
+                continue;
             PreparedRenderBatch renderBatch;
             bool ok;
             if (b->merged)
@@ -4305,17 +4374,272 @@ void Renderer::beginRenderPass(RenderPassContext *)
         m_renderPassRecordingCallbacks.start(m_renderPassRecordingCallbacks.userData);
 }
 
+bool Renderer::batchIntersectsWrites(const Batch *batch, const DamageFrame &frame) const
+{
+    if (!m_damage)
+        return true;
+    const QRect frameBox = frame.writes.boundingRect();
+    for (const Element *e = batch->first; e; e = e->nextInBatch) {
+        const QRect bounds = m_damage->bounds(e, frame);
+        if (bounds.intersects(frameBox) && frame.writes.intersects(bounds))
+            return true;
+    }
+    return false;
+}
+
+void Renderer::renderMergedBatchPartial(PreparedRenderBatch *renderBatch, const QRegion &region)
+{
+    const Batch *batch = renderBatch->batch;
+    if (!batch->vbo.buf || !batch->ibo.buf)
+        return;
+    auto *frame = m_damageFrame;
+    Q_ASSERT(frame && frame->partial());
+
+    Element *e = batch->first;
+    QSGGeometryNode *gn = e->node;
+    QSGGeometry *g = gn->geometry();
+    checkLineWidth(g);
+
+    const auto first = region.begin();
+    if (first == region.end())
+        return;
+    frame->currentScissor = frame->map.scissor(*first);
+    frame->currentRegion = *first;
+    QRhiCommandBuffer *cb = renderTarget().cb;
+    setGraphicsPipeline(cb, batch, e, false);
+
+    const bool perElementRanges = batch->drawSets.size() == 1
+        && g->drawingMode() == QSGGeometry::DrawTriangles;
+    const DrawSet &onlyDraw = batch->drawSets.at(0);
+    const int indexElemSize = mergedIndexElemSize();
+    const QRhiCommandBuffer::VertexInput *bindings = nullptr;
+    const QRhiCommandBuffer::VertexInput vbufBindings[] = {
+        { batch->vbo.buf, quint32(onlyDraw.vertices) },
+        { batch->vbo.buf, quint32(onlyDraw.zorders) }
+    };
+    bindings = vbufBindings;
+    const int bindingCount = useDepthBuffer() ? 2 : 1;
+
+    for (const QRect &rect : region) {
+        frame->currentScissor = frame->map.scissor(rect);
+        frame->currentRegion = rect;
+        cb->setScissor({frame->currentScissor.x(), frame->currentScissor.y(),
+                        frame->currentScissor.width(), frame->currentScissor.height()});
+        m_pstate.scissorSet = true;
+        if (!perElementRanges) {
+            for (int i = 0, ie = batch->drawSets.size(); i != ie; ++i) {
+                const DrawSet &draw = batch->drawSets.at(i);
+                const QRhiCommandBuffer::VertexInput vbufs[] = {
+                    { batch->vbo.buf, quint32(draw.vertices) },
+                    { batch->vbo.buf, quint32(draw.zorders) }
+                };
+                cb->setVertexInput(VERTEX_BUFFER_BINDING, useDepthBuffer() ? 2 : 1, vbufs,
+                                   batch->ibo.buf, draw.indices,
+                                   m_uint32IndexForRhi ? QRhiCommandBuffer::IndexUInt32
+                                                       : QRhiCommandBuffer::IndexUInt16);
+                cb->drawIndexed(draw.indexCount);
+                if (!frame->reference)
+                    ++frame->draws;
+            }
+            continue;
+        }
+
+        // Merged geometry stores each element's indices contiguously. Submit
+        // only spans of elements whose bounds intersect this damage rectangle
+        // instead of transforming and clipping the whole batch.
+        quint32 spanStart = 0;
+        quint32 spanCount = 0;
+        const auto flushSpan = [&] {
+            if (!spanCount)
+                return;
+            const quint32 byteOffset = quint32(onlyDraw.indices)
+                + spanStart * quint32(indexElemSize);
+            cb->setVertexInput(VERTEX_BUFFER_BINDING, bindingCount, bindings,
+                               batch->ibo.buf, byteOffset,
+                               m_uint32IndexForRhi ? QRhiCommandBuffer::IndexUInt32
+                                                   : QRhiCommandBuffer::IndexUInt16);
+            cb->drawIndexed(spanCount);
+            if (!frame->reference)
+                ++frame->draws;
+            spanCount = 0;
+        };
+        for (Element *el = batch->first; el; el = el->nextInBatch) {
+            const bool hit = frame->reference
+                || m_damage->bounds(el, *frame).intersects(rect);
+            if (!hit)
+                continue;
+            if (!spanCount) {
+                spanStart = el->mergedIndexStart;
+                spanCount = el->mergedIndexCount;
+            } else if (spanStart + spanCount == el->mergedIndexStart) {
+                spanCount += el->mergedIndexCount;
+            } else {
+                flushSpan();
+                spanStart = el->mergedIndexStart;
+                spanCount = el->mergedIndexCount;
+            }
+        }
+        flushSpan();
+    }
+}
+
+void Renderer::renderUnmergedBatchPartial(PreparedRenderBatch *renderBatch, const QRegion &region)
+{
+    const Batch *batch = renderBatch->batch;
+    if (!batch->vbo.buf)
+        return;
+    auto *frame = m_damageFrame;
+    Q_ASSERT(frame && frame->partial());
+
+    Element *e = batch->first;
+    quint32 vOffset = 0;
+    quint32 iOffset = 0;
+    QRhiCommandBuffer *cb = renderTarget().cb;
+
+    while (e) {
+        QSGGeometry *g = e->node->geometry();
+        checkLineWidth(g);
+        const int effectiveIndexSize = m_uint32IndexForRhi ? sizeof(quint32) : g->sizeOfIndex();
+        const QRect bounds = m_damage->bounds(e, *frame);
+        if (!region.intersects(bounds)) {
+            vOffset += g->sizeOfVertex() * g->vertexCount();
+            iOffset += g->indexCount() * effectiveIndexSize;
+            e = e->nextInBatch;
+            continue;
+        }
+
+        QRect firstRect;
+        for (const QRect &rect : region) {
+            if (bounds.intersects(rect)) {
+                firstRect = rect;
+                break;
+            }
+        }
+        if (firstRect.isEmpty()) {
+            vOffset += g->sizeOfVertex() * g->vertexCount();
+            iOffset += g->indexCount() * effectiveIndexSize;
+            e = e->nextInBatch;
+            continue;
+        }
+
+        frame->currentScissor = frame->map.scissor(firstRect);
+        frame->currentRegion = firstRect;
+        setGraphicsPipeline(cb, batch, e, false);
+
+        for (const QRect &rect : region) {
+            if (!bounds.intersects(rect))
+                continue;
+            frame->currentScissor = frame->map.scissor(rect);
+            frame->currentRegion = rect;
+            const auto scissor = frame->currentScissor;
+            cb->setScissor({scissor.x(), scissor.y(), scissor.width(), scissor.height()});
+            m_pstate.scissorSet = true;
+            const QRhiCommandBuffer::VertexInput vbufBinding(batch->vbo.buf, vOffset);
+            if (g->indexCount()) {
+                if (batch->ibo.buf) {
+                    cb->setVertexInput(VERTEX_BUFFER_BINDING, 1, &vbufBinding,
+                                       batch->ibo.buf, iOffset,
+                                       effectiveIndexSize == sizeof(quint32) ? QRhiCommandBuffer::IndexUInt32
+                                                                             : QRhiCommandBuffer::IndexUInt16);
+                    cb->drawIndexed(g->indexCount());
+                }
+            } else {
+                cb->setVertexInput(VERTEX_BUFFER_BINDING, 1, &vbufBinding);
+                cb->draw(g->vertexCount());
+            }
+            if (!frame->reference && (!g->indexCount() || batch->ibo.buf))
+                ++frame->draws;
+        }
+
+        vOffset += g->sizeOfVertex() * g->vertexCount();
+        iOffset += g->indexCount() * effectiveIndexSize;
+        e = e->nextInBatch;
+    }
+}
+
 void Renderer::recordBatch(PreparedRenderBatch *prepared)
 {
     const Batch *batch = prepared->batch;
+    auto *frame = m_damageFrame;
     if (!passStatus().valid)
         return;
-    if (batch->merged)
-        renderMergedBatch(prepared);
-    else if (batch->isRenderNode)
+    if (frame && !frame->reference)
+        ++frame->batches;
+    if (frame && batch->isRenderNode && frame->reference) {
+        // Only the non-drawing GLES footprint marker permits replay.
+        if (batch->clipState.type & ClipState::StencilClip)
+            enqueueStencilDraw(batch);
+        return;
+    }
+    if (!frame || !frame->partial()) {
+        if (batch->merged)
+            renderMergedBatch(prepared);
+        else if (batch->isRenderNode)
+            renderRhiRenderNode(batch);
+        else
+            renderUnmergedBatch(prepared);
+        return;
+    }
+
+    // Later batches may reuse the stencil produced here even if this batch
+    // has no colour writes. Build it once, independently of damage.
+    const QRect clip = batchClip(batch, *frame);
+    if (batch->isRenderNode) {
+        auto *node = static_cast<RenderNodeElement *>(batch->first)->renderNode;
+        if (dynamic_cast<SurfaceMarker *>(node)) {
+            // The GLES footprint is a child of its image. Do not notify it
+            // merely because some other surface was sampled this frame.
+            const auto *parent = m_nodes.value(node->parent());
+            if (parent && parent->type() == QSGNode::GeometryNodeType
+                && !frame->writes.intersects(clip & m_damage->bounds(parent->element(), *frame))) {
+                if (batch->clipState.type & ClipState::StencilClip)
+                    enqueueStencilDraw(batch);
+                return;
+            }
+        }
+        frame->currentScissor = frame->map.scissor(clip);
         renderRhiRenderNode(batch);
+        return;
+    }
+    if (batch->clipState.type & ClipState::StencilClip)
+        enqueueStencilDraw(batch);
+    QRegion region(clip);
+    if (!frame->reference) {
+        region &= frame->writes;
+        QRect coverage;
+        int front = 0;
+        for (auto *e = batch->first; e; e = e->nextInBatch) {
+            coverage |= m_damage->bounds(e, *frame);
+            front = qMax(front, e->order);
+        }
+        region &= coverage;
+        if (region.isEmpty()) {
+            ++frame->skipped;
+            return;
+        }
+        if (!batch->hasDrawCallbacks && !frame->covers.isEmpty()) {
+            const auto affected = region.boundingRect().intersected(coverage);
+            for (const auto &cover : std::as_const(frame->covers)) {
+                if (cover.order > front && cover.rect.contains(affected)) {
+                    ++frame->occluded;
+                    return;
+                }
+            }
+        }
+    }
+    if (batch->merged)
+        renderMergedBatchPartial(prepared, region);
     else
-        renderUnmergedBatch(prepared);
+        renderUnmergedBatchPartial(prepared, region);
+    if (!frame->reference && batch->hasDrawCallbacks) {
+        for (auto *e = batch->first; e; e = e->nextInBatch) {
+            if (!e->drawCallbackNode || !region.intersects(m_damage->bounds(e, *frame)))
+                continue;
+            const auto entry = nodeDrawCallbackFor(e->drawCallbackNode);
+            if (entry.callback && entry.texture == e->drawCallbackTexture)
+                entry.callback(entry.userData);
+        }
+    }
 }
 
 void Renderer::recordRenderPass(RenderPassContext *ctx)

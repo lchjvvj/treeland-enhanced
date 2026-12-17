@@ -24,8 +24,10 @@
 #include <private/qsgrendernode_p.h>
 #include <private/qdatabuffer_p.h>
 #include <private/qsgtexture_p.h>
-#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
 #include <private/qsgnode_p.h>
+
+#if QT_VERSION < QT_VERSION_CHECK(6, 12, 0)
+#error "Waylib requires Qt 6.12 or newer"
 #endif
 
 #include <QtCore/QBitArray>
@@ -38,17 +40,12 @@ QT_BEGIN_NAMESPACE
 
 namespace WSGBatchRenderer
 {
+class DamageTracker;
+struct DamageFrame;
+
 #define QSG_RENDERER_COORD_LIMIT 1000000.0f
 
-inline quint8 wsgNodeMutabilityGroup(const QSGNode *node)
-{
-    // Qt 6.12 declares QSGNodePrivate::mutabilityGroup() but only marks the
-    // class Q_AUTOTEST_EXPORT, so the symbol is missing from release builds.
-    // The vendored renderer follows Qt 6.11 invalidation rules, so keep the
-    // group neutral instead of linking against a private Qt symbol.
-    Q_UNUSED(node);
-    return 0;
-}
+quint8 wsgNodeMutabilityGroup(const QSGNode *node);
 
 struct Vec;
 struct Rect;
@@ -327,6 +324,10 @@ struct Element {
     // renderer's node registry when the batch is drawn.
     const QSGNode *drawCallbackNode = nullptr;
     const QSGTexture *drawCallbackTexture = nullptr;
+    // Index range in a merged batch's index buffer. Valid only while the
+    // batch has one draw set and uses DrawTriangles.
+    quint32 mergedIndexStart = 0;
+    quint32 mergedIndexCount = 0;
 
     uint boundsComputed : 1;
     uint boundsOutsideFloatRange : 1;
@@ -793,6 +794,7 @@ public:
         m_inheritedClip = clip;
         m_inlineOwner = owner;
     }
+    DamageFrame *setDamageFrame(DamageFrame *frame) { return std::exchange(m_damageFrame, frame); }
     PassStatus &passStatus();
 
 protected:
@@ -841,8 +843,15 @@ private:
 
     friend class Updater;
     friend class RhiVisualizer;
+    friend class DamageTracker;
+
+    std::unique_ptr<DamageTracker> m_damage;
     QMatrix4x4 renderNodeMatrix(const RenderNodeElement *element) const;
+    DamageFrame *m_damageFrame = nullptr;
     void recordBatch(PreparedRenderBatch *batch);
+    void renderMergedBatchPartial(PreparedRenderBatch *batch, const QRegion &region);
+    void renderUnmergedBatchPartial(PreparedRenderBatch *batch, const QRegion &region);
+    bool batchIntersectsWrites(const Batch *batch, const DamageFrame &frame) const;
     void runNodeDrawCallbacks(const Batch *batch);
 
     void destroyGraphicsResources();

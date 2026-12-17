@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "woutputhelper.h"
+#include "wsgdamage_p.h"
 #include "wayliblogging.h"
 #include "wrenderhelper.h"
 #include "woutput.h"
@@ -536,13 +537,16 @@ bool WOutputHelper::commitPrepared(wlr_buffer *expected, bool *accepted)
     const bool sizeOk = !submitting || pendingSize() == QSize(expected->width, expected->height);
     if (modesetCommit || (state.committed & (WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)))
         state.committed &= ~WLR_OUTPUT_STATE_DAMAGE;
+    const bool failCommit = submitting && (modesetCommit
+        ? d->extraState && WSGBatchRenderer::failDamageStage("modeset")
+        : WSGBatchRenderer::failDamageStage("commit"));
     const bool activePlanes = (state.committed & WLR_OUTPUT_STATE_LAYERS) && !d->layerBuffers.empty();
     // A native commit can synchronously stage another configuration. Only
     // answer the jobs for the state that actually went to the backend.
     ExtraState committedExtraState = std::move(d->extraState);
     QList<WOutputHelperPrivate::CommitJobEntry> afterJobs;
     afterJobs.swap(d->afterCommitJobs);
-    const bool ok = mergeOk && sizeOk && wlr_output_commit_state(d->qwoutput(), &state);
+    const bool ok = mergeOk && sizeOk && !failCommit && wlr_output_commit_state(d->qwoutput(), &state);
     if (!d->output) {
         wlr_output_state_finish(&state);
         for (const auto &entry : afterJobs)

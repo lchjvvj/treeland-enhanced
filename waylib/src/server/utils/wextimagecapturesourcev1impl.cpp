@@ -7,6 +7,7 @@
 #include "woutput.h"
 #include "wrenderhelper.h"
 #include "wqmlhelper_p.h"
+#include "wsgdamage_p.h"
 #include "wtools.h"
 #include "wayliblogging.h"
 
@@ -456,7 +457,7 @@ void WExtImageCaptureSourceV1Impl::finishRender(wlr_ext_image_copy_capture_frame
 
     const bool drawn = m_renderer->render(0, {});
     const bool released = m_renderer->releaseCaptureBuffer();
-    pending.recorded = drawn && released;
+    pending.recorded = drawn && released && !WSGBatchRenderer::failDamageStage("capture");
     m_renderer->endRender(pending.recorded);
 }
 

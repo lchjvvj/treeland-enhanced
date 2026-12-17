@@ -15,6 +15,7 @@
 #include "platformplugin/types.h"
 #include "private/wprivateaccessor_p.h"
 #include "wsgbatchrenderer_p.h"
+#include "wsgdamageframe_p.h"
 #include "utils/private/wvulkantrace_p.h"
 
 #include <QQuickItem>
@@ -1320,6 +1321,13 @@ public:
         }
 
         {
+#ifdef QT_DEBUG
+            if (auto *frame = canvasFrame(); frame && frame->partial()
+                && WSGBatchRenderer::failDamageStage("backdrop-prepare")) {
+                failVulkanPreparation("interrupted Vulkan backdrop preparation", ct);
+                return;
+            }
+#endif
             const auto ensureInlineRenderer = [&] (
                 std::unique_ptr<VulkanInlineRenderer> &inlineRenderer,
                 const char *role) {
@@ -1482,6 +1490,12 @@ private:
                 return;
             }
         }
+        if (auto *frame = canvasFrame(); frame && frame->partial()
+            && WSGBatchRenderer::failDamageStage("gles-backdrop-prepare")) {
+            reset();
+            failGles("interrupted offscreen preparation");
+            return;
+        }
         glesReady = true;
     }
 
@@ -1514,6 +1528,8 @@ private:
             if (rhi->endOffscreenFrame() != QRhi::FrameOpSuccess)
                 return false;
         }
+        if (frame && frame->partial() && WSGBatchRenderer::failDamageStage("gles-backdrop"))
+            return false;
         if (sgTexture()->rhiTexture() != target)
             sgTexture()->setTexture(target);
         doNotifyTextureChanged();
@@ -1705,6 +1721,10 @@ private:
         const auto passGuard = qScopeGuard(resumeOuterPass);
 
         auto *frame = canvasFrame();
+        if (frame && frame->partial() && WSGBatchRenderer::failDamageStage("backdrop")) {
+            disableVulkanForFrame("interrupted Vulkan backdrop pass", currentTexture);
+            return;
+        }
         if (hasRotation) {
             if (!vulkanRotationRenderer) {
                 disableVulkanForFrame(

@@ -6,6 +6,7 @@
 #include "wrenderhelper.h"
 #include "wsurfaceitem.h"
 #include "private/wglobal_p.h"
+#include "scenegraph/wsgdamage_p.h"
 #include "scenegraph/wsgdrawcallback_p.h"
 #include "utils/private/wvulkantrace_p.h"
 #include "wayliblogging.h"
@@ -339,6 +340,20 @@ public:
         return legacyBuffer;
     }
 
+    // Target an incremental client update, independently of how many output,
+    // cursor or mirror textures were imported while the window was opening.
+    bool rejectClientImport([[maybe_unused]] wlr_buffer *next) const
+    {
+#ifdef QT_DEBUG
+        const auto *previous = currentBuffer();
+        return previous && next && next != previous && window->rhi() && wlr_client_buffer_get(next)
+            && qtTexture.textureSize() == QSize(next->width, next->height)
+            && WSGBatchRenderer::failDamageStage("client-import");
+#else
+        return false;
+#endif
+    }
+
     void updateMipmapFiltering()
     {
         // Only the Vulkan bridge states this explicitly: it wraps externally
@@ -358,7 +373,8 @@ public:
         if (!targetTexture)
             targetTexture = &qtTexture;
         const bool forceShaderReadOnlyLayout = isVulkanRhi();
-        const bool ok = WRenderHelper::makeTexture(window->rhi(), newTexture, targetTexture,
+        const bool ok = !rejectClientImport(newBuffer)
+            && WRenderHelper::makeTexture(window->rhi(), newTexture, targetTexture,
                                           forceShaderReadOnlyLayout);
         if (Q_UNLIKELY(!ok)) {
             const QSize bufferSize = newBuffer
@@ -390,10 +406,11 @@ public:
         return true;
     }
 
-    void updateLegacyRhiTexture()
+    void updateLegacyRhiTexture(bool rejectImport = false)
     {
         Q_ASSERT(texture);
-        const bool ok = WRenderHelper::makeTexture(window->rhi(), texture, &qtTexture);
+        const bool ok = !rejectImport && !(window->rhi() && WSGBatchRenderer::failDamageStage("gles-import"))
+            && WRenderHelper::makeTexture(window->rhi(), texture, &qtTexture);
         if (Q_UNLIKELY(!ok || (window->rhi() && !qtTexture.rhiTexture()))) {
             qCWarning(lcWlQtQuickTexture) << "Failed to make texture:" << texture
                                         << ", width height:" << texture->width
@@ -591,12 +608,13 @@ void WSGTextureProvider::setTexture(wlr_texture *texture, wlr_buffer *srcBuffer)
     W_D(WSGTextureProvider);
 
     if (!d->isVulkanRhi()) {
+        const bool rejectImport = d->rejectClientImport(srcBuffer);
         d->cleanTexture();
         d->texture = texture;
         d->legacyBuffer = srcBuffer;
         d->ownsTexture = false;
         if (texture)
-            d->updateLegacyRhiTexture();
+            d->updateLegacyRhiTexture(rejectImport);
 
         Q_EMIT textureChanged();
         return;

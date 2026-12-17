@@ -54,6 +54,9 @@ Item {
         sourceComponent: RenderBufferBlitter {
             id: blitter
             anchors.fill: parent
+            // All final passes below fill the item with no padding. The mask
+            // restricts output only; the complete backdrop is still needed.
+            boundedContent: true
             // Keep RenderBufferBlitter.offscreen at its default true (do not bind
             // root.contentOffscreen); setting it false paints the raw unblurred
             // texture over the effect output.

@@ -20,6 +20,7 @@
 #include <woutput.h>
 #include <woutputlayout.h>
 #include <woutputviewport.h>
+#include <wrenderhelper.h>
 #include <wscopedvalue.h>
 #include <wlr_all.h>
 
@@ -30,6 +31,7 @@
 #include <QList>
 #include <QMetaObject>
 #include <QPointer>
+#include <QQuickWindow>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QThread>
@@ -158,6 +160,11 @@ class OutputStartupTest : public QObject
 private Q_SLOTS:
     void initTestCase()
     {
+        const auto renderer = qgetenv("OUTPUT_TEST_RENDERER");
+        if (renderer == "gles2")
+            QCOMPARE(QQuickWindow::graphicsApi(), QSGRendererInterface::OpenGL);
+        if (renderer == "vulkan")
+            QCOMPARE(QQuickWindow::graphicsApi(), QSGRendererInterface::Vulkan);
         auto *server = WaylandServer::instance();
         QVERIFY(server);
         auto *outputManager = server->outputHardware();
@@ -845,6 +852,8 @@ private:
 
 int main(int argc, char *argv[])
 {
+    if (qgetenv("OUTPUT_TEST_RENDERER") == "vulkan" && !WRenderHelper::hasVulkanSupport())
+        return 77;
     qputenv("QML_DISABLE_DISK_CACHE", "1");
     qputenv("TREELAND_DISABLE_WALLPAPER", "1");
 
