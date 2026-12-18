@@ -5,6 +5,7 @@
 #include "treeland-output-group-manager-v1.h"
 #include "treeland-output-group-manager-unstable-v1-client-protocol.h"
 #include "wlr-output-management-unstable-v1-client-protocol.h"
+#include "xdg-toplevel-client.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -14,6 +15,9 @@
 extern void output_group_read_state(void *data);
 extern void output_group_set_output_enabled(void *data);
 extern void output_group_render(void *data);
+extern void output_group_watch_mirror(void *data);
+extern void output_group_place_window(void *data);
+extern void output_group_window_owner(void *data);
 
 #define MAX_HEADS OUTPUT_GROUP_TEST_MAX_OUTPUTS
 
@@ -73,6 +77,8 @@ struct test_ctx {
     struct zwlr_output_configuration_v1 *configuration;
     int configurationSucceeded;
     int configurationFailed;
+    int mirrorRefresh;
+    int finishedHeads;
 
     struct test_result *results;
     int result_count;
@@ -328,7 +334,7 @@ static void head_scale_event(void *data, struct zwlr_output_head_v1 *head, wl_fi
 
 static void head_finished_event(void *data, struct zwlr_output_head_v1 *head)
 {
-    (void)data;
+    ++((struct head_slot *)data)->ctx->finishedHeads;
     (void)head;
 }
 
@@ -610,6 +616,40 @@ static int second_add_mirror_verify(struct test_ctx *ctx)
         && ctx->server.is_copy[secondMirror]
         && ctx->server.proxy_index[secondMirror] == secondSource
         && ctx->server.group_count == 2;
+}
+
+static int switch_source_with_window(struct test_ctx *ctx)
+{
+    struct xdg_toplevel_client window = { 0 };
+    if (!xdg_toplevel_client_create_with_solid_buffer(&ctx->connection, &window, 160, 96, 0xffff00ffu))
+        return 0;
+
+    // Keep the pointer on the unrelated first group. Only the initial
+    // placement is explicit: the compositor must migrate the window itself.
+    char owner[OUTPUT_GROUP_TEST_MAX_NAME] = { 0 };
+    int ok = wl_display_roundtrip(ctx->connection.display) >= 0
+        && invoke_on_server_thread(output_group_place_window, ctx->uuid[2])
+        && invoke_on_server_thread(output_group_window_owner, owner)
+        && strcmp(owner, ctx->uuid[2]) == 0;
+    if (!ok) {
+        fprintf(stderr, "initial window=%s expected=%s\n", owner, ctx->uuid[2]);
+    } else {
+        struct group_proxy *p = &ctx->second;
+        const int count = p->state_count;
+        treeland_output_group_v1_set_source(p->obj, ctx->uuid[3]);
+        treeland_output_group_v1_commit(p->obj);
+        owner[0] = '\0';
+        ok = wl_display_roundtrip(ctx->connection.display) >= 0
+            && p->state_count > count && p->failure_count == 0
+            && strcmp(p->source, ctx->uuid[3]) == 0 && p->mirror_count == 1
+            && strcmp(p->mirrors[0], ctx->uuid[2]) == 0
+            && invoke_on_server_thread(output_group_window_owner, owner)
+            && strcmp(owner, ctx->uuid[3]) == 0;
+        if (!ok)
+            fprintf(stderr, "source switch: window=%s source=%s\n", owner, p->source);
+    }
+    xdg_toplevel_client_destroy(&window);
+    return ok;
 }
 
 static int run_dissolve_second(struct test_ctx *ctx)
@@ -950,11 +990,8 @@ static int set_source_sequence_dissolve_verify(struct test_ctx *ctx)
     return ctx->queued.removed_count == 1;
 }
 
-// Reconfiguring the outputs through wlr-output-management tears copy mode down
-// and re-applies it from the groups. The protocol state must end up matching
-// what is actually rendered, also when the apply changes nothing about output
-// availability (here: the mirror head only moves).
-static int run_output_management_apply(struct test_ctx *ctx)
+// Change the panel in place. Position is ignored for a mirror.
+static int apply_mirror(struct test_ctx *ctx, int refresh)
 {
     if (!ctx->wlrManager || !ctx->headsDone || !read_server_state(ctx))
         return 0;
@@ -976,18 +1013,29 @@ static int run_output_management_apply(struct test_ctx *ctx)
         return 0;
     }
 
-    // Headless outputs have no advertised fixed mode; use the custom mode the
-    // compositor already runs them with and only move the head.
-    zwlr_output_configuration_head_v1_set_custom_mode(configHead, 1920, 1080, 0);
+    ctx->configurationSucceeded = ctx->configurationFailed = 0;
+    ctx->mirrorRefresh = refresh;
+    zwlr_output_configuration_head_v1_set_custom_mode(configHead, 1280, 720, refresh);
     zwlr_output_configuration_head_v1_set_position(configHead, 40, 60);
-    zwlr_output_configuration_head_v1_set_transform(configHead, WL_OUTPUT_TRANSFORM_NORMAL);
-    zwlr_output_configuration_head_v1_set_scale(configHead, wl_fixed_from_int(1));
+    zwlr_output_configuration_head_v1_set_transform(configHead, WL_OUTPUT_TRANSFORM_90);
+    zwlr_output_configuration_head_v1_set_scale(configHead, wl_fixed_from_double(1.25));
     zwlr_output_configuration_head_v1_set_adaptive_sync(
         configHead, ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_DISABLED);
 
     ctx->configuration = configuration;
     zwlr_output_configuration_v1_apply(configuration);
     return 1;
+}
+
+static int run_output_management_apply(struct test_ctx *ctx)
+{
+    return invoke_on_server_thread(output_group_watch_mirror, ctx->uuid[1])
+        && apply_mirror(ctx, 60000);
+}
+
+static int run_mirror_refresh(struct test_ctx *ctx)
+{
+    return apply_mirror(ctx, 75000);
 }
 
 static int output_management_apply_verify(struct test_ctx *ctx)
@@ -1012,8 +1060,7 @@ static int output_management_apply_verify(struct test_ctx *ctx)
         return 0;
     }
 
-    // The compositor re-applies the groups asynchronously; the last reported
-    // group state must match the real output objects.
+    // Reconciliation must keep this mirror and its original source.
     const struct group_proxy *p = &ctx->first;
     for (int i = 0; i < 10; ++i) {
         if (!invoke_on_server_thread(output_group_render, NULL))
@@ -1024,6 +1071,13 @@ static int output_management_apply_verify(struct test_ctx *ctx)
         const int sourceIndex = find_output(&ctx->server, ctx->uuid[0]);
         const int mirrorIndex = find_output(&ctx->server, ctx->uuid[1]);
         if (p->mirror_count == 1 && strcmp(p->mirrors[0], ctx->uuid[1]) == 0
+            && sourceIndex >= 0 && mirrorIndex >= 0
+            && !ctx->finishedHeads && ctx->server.scene_dpr_milli == 1000
+            && !ctx->server.mirror_replaced && !ctx->server.mirror_entered_layout
+            && ctx->server.width[mirrorIndex] == 1280 && ctx->server.height[mirrorIndex] == 720
+            && ctx->server.refresh[mirrorIndex] == ctx->mirrorRefresh
+            && ctx->server.transform[mirrorIndex] == WL_OUTPUT_TRANSFORM_90
+            && ctx->server.scale_milli[mirrorIndex] == 1250
             && ctx->server.is_copy[mirrorIndex]
             && ctx->server.proxy_index[mirrorIndex] == sourceIndex) {
             return 1;
@@ -1031,8 +1085,9 @@ static int output_management_apply_verify(struct test_ctx *ctx)
     }
 
     const int mirrorIndex = find_output(&ctx->server, ctx->uuid[1]);
-    fprintf(stderr, "group state does not match the outputs after an apply: mirrors=%d copy=%d\n",
-            p->mirror_count, mirrorIndex >= 0 ? ctx->server.is_copy[mirrorIndex] : -1);
+    fprintf(stderr, "mirror apply: mirrors=%d copy=%d finished heads=%d scene DPR/1000=%d\n",
+            p->mirror_count, mirrorIndex >= 0 ? ctx->server.is_copy[mirrorIndex] : -1,
+            ctx->finishedHeads, ctx->server.scene_dpr_milli);
     return 0;
 }
 
@@ -1055,6 +1110,7 @@ static int run_output_management_disable_mirror(struct test_ctx *ctx)
     zwlr_output_configuration_v1_add_listener(configuration, &configuration_listener, ctx);
     zwlr_output_configuration_v1_disable_head(configuration, slot->head);
 
+    ctx->configurationSucceeded = ctx->configurationFailed = 0;
     ctx->first.state_count_at = ctx->first.state_count;
     ctx->configuration = configuration;
     zwlr_output_configuration_v1_apply(configuration);
@@ -1089,7 +1145,7 @@ static int output_management_disable_mirror_verify(struct test_ctx *ctx)
             return 0;
 
         const int mirrorIndex = find_output(&ctx->server, ctx->uuid[1]);
-        if (mirrorIndex >= 0 && !ctx->server.is_enabled[mirrorIndex]
+        if (!ctx->finishedHeads && mirrorIndex >= 0 && !ctx->server.is_enabled[mirrorIndex]
             && ctx->first.mirror_count == 0 && slot && slot->enabled == 0) {
             return 1;
         }
@@ -1129,6 +1185,7 @@ static const struct test_case cases[] = {
     { "group.first.add_output", run_first_add_mirror, first_add_mirror_verify },
     { "group.create.second", run_create_second, create_second_verify },
     { "group.second.add_output.two_groups_independent", run_second_add_mirror, second_add_mirror_verify },
+    { "group.second.set_source.window_follows", switch_source_with_window, NULL },
     { "group.dissolve.second.other_group_unaffected", run_dissolve_second, dissolve_second_verify },
     { "group.add_output.duplicate", run_duplicate_mirror, duplicate_mirror_verify },
     { "group.set_source.invalid_output", run_invalid_output, invalid_output_verify },
@@ -1143,6 +1200,8 @@ static const struct test_case cases[] = {
     { "group.mirror.switched_on_again", run_mirror_off_then_on, mirror_off_then_on_verify },
     { "group.output_management.apply_state_consistent", run_output_management_apply,
       output_management_apply_verify },
+    { "group.output_management.refresh_only", run_mirror_refresh, output_management_apply_verify },
+    { "group.output_management.unchanged_mirror", run_mirror_refresh, output_management_apply_verify },
     { "group.output_management.disable_mirror", run_output_management_disable_mirror,
       output_management_disable_mirror_verify },
     { "group.dissolve.first", run_dissolve_first, dissolve_first_verify },

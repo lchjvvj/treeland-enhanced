@@ -330,11 +330,20 @@ extern "C" void isolation_scale_a(void *)
         sessionA->outputManager()->setScale(output->output(), 1.5);
 }
 
-extern "C" void isolation_switch_b(void *)
+extern "C" void isolation_switch_b(void *data)
 {
     sessionA->workspace()->createModel(QStringLiteral("session-A-second"));
     sessionA->workspace()->switchTo(1, false);
-    WaylandServer::instance()->sessionManager()->updateActiveUserSession(sessionB->username(), sessionB->id());
+    auto *server = WaylandServer::instance();
+    const QPointer<Output> output = server->rootSurfaceContainer()->primaryOutput();
+    // Switch in the same event turn, before the menu's scale request can
+    // reach a frame. The already committed 150% is shared by both sessions.
+    if (output)
+        sessionA->outputManager()->setScale(output->output(), 1.25);
+    const auto staged = output ? output->extraState() : nullptr;
+    server->sessionManager()->updateActiveUserSession(sessionB->username(), sessionB->id());
+    *static_cast<int *>(data) = staged && staged->scale == 1.25f && output && output->output()
+        && output->extraState() != staged && output->output()->scale() == 1.5f;
     previewSurfaces = -1;
     previewRequests = 0;
     foreignPreviewSurfaces = 0;

@@ -36,6 +36,7 @@ class WAYLIB_SERVER_EXPORT WOutput : public QObject, public WObject
     W_DECLARE_PRIVATE(WOutput)
     Q_PROPERTY(bool enabled READ isEnabled NOTIFY enabledChanged)
     Q_PROPERTY(QSize size READ effectiveSize NOTIFY effectiveSizeChanged)
+    Q_PROPERTY(QSize pixelSize READ size NOTIFY modeChanged)
     Q_PROPERTY(Transform orientation READ orientation NOTIFY orientationChanged)
     Q_PROPERTY(float scale READ scale NOTIFY scaleChanged)
     Q_PROPERTY(bool forceSoftwareCursor READ forceSoftwareCursor WRITE setForceSoftwareCursor NOTIFY forceSoftwareCursorChanged)

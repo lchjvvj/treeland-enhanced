@@ -29,6 +29,11 @@ headless CI 的真实 output 没有 gamma LUT，wlroots 因此发送 `failed`。
 `test_wlr_gamma_control_unstable_v1_drm`。它使用 `WLR_BACKENDS=drm`，不创建 headless output；
 因此普通无头 CI 不会注册或执行它。
 
+协议 fixture 的私有总线提供只用于启动查询的 `login1`，不能分配 DRM 设备。
+DRM runner 在创建私有总线前用 `wlr_session_create()` 实测 seatd 会话；
+优先使用 `SEATD_SOCK`，默认探测 `/run/seatd.sock`、`/run/dde-seatd.sock`。
+无法打开时报告 socket 并返回 77；这不算通过 LUT 验证。已打开会话后的渲染或提交错误仍是失败。
+
 运行时只有在物理 output 发送一次非零 `gamma_size` 时才继续。client 生成三条完整、非 identity
 LUT ramp 并调用 `set_gamma`；wlroots 发出的 `set_gamma` signal 必须经生产 `WaylandServer::setGamma()`
 提交到实际 DRM output。commit 失败会由 WaylandServer 发送 `failed`，测试将其判为失败；没有可用 LUT、

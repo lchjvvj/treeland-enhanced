@@ -23,7 +23,7 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
 
 | 协议 | 覆盖等级 | 主要生产结果 |
 | --- | --- | --- |
-| [Session 窗口隔离](session-isolation/README.md) | E（新增，待执行） | pointer-gestures 每连接单 global（新增待执行）、两个真实 Session 的窗口模型、工作区、三种 foreign-toplevel 枚举、跨 Session 预览及 LayerShell 逻辑输出/专属区域、最小化模型隔离及共享系统缩放（A/B=1.5，切换不恢复）、三个 output head 的身份和账户往返切换稳定性、四个捕获协议 registry 实例隔离（待执行）、xdg-foreign 单 global 接口对象（待执行）、shell 协议实例及 appearance 请求/事件隔离；快捷键后台即时绑定、upsert/解绑及切换保留；同 appId 闪屏关闭及各用户历史尺寸隔离、后台子 socket 窗口激活恢复及协议 socket 归属（待执行），以及停用 Session 全 surface 隐藏/禁用/NonLive（新增待执行）；同账户换 ID 重登、延迟清理旧 Session 后的桌面激活与 registry 隔离 |
+| [Session 窗口隔离](session-isolation/README.md) | E | pointer-gestures 每连接单 global、两个真实 Session 的窗口模型、工作区、三种 foreign-toplevel 枚举、跨 Session 预览及 LayerShell 逻辑输出/专属区域、最小化模型隔离、共享已提交的系统缩放并在切换时撤销旧会话暂存的缩放、三个 output head 的身份和账户往返切换稳定性、四个捕获协议 registry 实例隔离、xdg-foreign 单 global 接口对象、shell 协议实例及 appearance 请求/事件隔离；快捷键后台即时绑定、upsert/解绑及切换保留；同 appId 闪屏关闭及各用户历史尺寸隔离、后台子 socket 窗口激活恢复及协议 socket 归属，以及停用 Session 全 surface 隐藏/禁用/NonLive；同账户换 ID 重登、延迟清理旧 Session 后的桌面激活与 registry 隔离 |
 | [Session 协议销毁](session-protocol-lifecycle/README.md) | E（新增，待编译、待执行） | 八个原生销毁信号、两个无 destroy 信号的 capture manager global 清理、重复 detach、Session 接口移除、真实客户端连接关闭及其他 Session 连接保留、同账户重建；新增额外共享引用下同步 shutdown、mapped 窗口和子 socket 断连、重复 shutdown 断言（待编译执行） |
 | [用户 socket 生命周期](session-isolation/README.md#用户-socket-生命周期) | E（新增，待执行） | 真实 D-Bus 注册、重复注册保留连接、原 owner 注销保留替换连接、当前 owner 注销释放监听器、用户 socket 启停跟随 Session 且不受当前显示用户影响、Session 注销断开该会话的用户 socket 和后代 socket 连接 |
 | [测试框架架构](framework/README.md) | 基础设施 | runner、fixture、C client、生产状态桥接与 E/V 断言边界 |
@@ -46,7 +46,7 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
 | [prelaunch splash 桌面集成](treeland-prelaunch-splash-desktop-v2/README.md) | E / V | splash wrapper 创建/销毁；AM 图标在 splash item 与客户端 `wl_buffer` 都销毁后仍由 wrapper 持有；dock preview 标题行图标 item 的 buffer 指针、尺寸与纹理像素；无图标窗口与悬停切换不产生 `WBufferItem` / QML 警告 |
 | [screensaver-v2](treeland-screensaver-v2/README.md) | E / P | 真实 ext-idle 抑制生命周期 |
 | [shortcut-manager-v3](treeland-shortcut-manager-v3/README.md) | E / P | 聚焦窗口捕获与快捷键激活 |
-| [output-group-manager-v1](treeland-output-group-manager-v1/README.md) | P / E | 输出分组创建/镜像/解散；set_source 与 add/remove_output 的 uuid 校验 |
+| [output-group-manager-v1](treeland-output-group-manager-v1/README.md) | P / E | 输出分组创建/镜像/解散、双组切换复制源时窗口归属、镜像原地配置与单屏禁用、uuid 校验 |
 | [wallpaper-color-v1](treeland-wallpaper-color-v1/README.md) | I | 订阅、去重与颜色通知 |
 | [wallpaper-manager-unstable-v1](treeland-wallpaper-manager-unstable-v1/README.md) | I / P | 真实输出上的壁纸资源生命周期 |
 | [wallpaper-shell-unstable-v1](treeland-wallpaper-shell-unstable-v1/README.md) | I / P | wallpaper shell 与 notifier 生命周期 |
@@ -62,9 +62,9 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
 | [wlr-data-control-unstable-v1](wlr-data-control-unstable-v1/README.md) | P / E | 两个真实 client 间的 seat selection、offer 与 pipe 传输 |
 | [wlr-export-dmabuf-unstable-v1](wlr-export-dmabuf-unstable-v1/README.md) | P / V（GPU 条件） | pixman temporary-cancel；开窗动画结束后的 GPU DMA-BUF export/readback |
 | [wlr-foreign-toplevel-management-unstable-v1](wlr-foreign-toplevel-management-unstable-v1/README.md) | P / E | 标准 foreign manager 的 toplevel 枚举、状态与焦点 |
-| [wlr-gamma-control-unstable-v1](wlr-gamma-control-unstable-v1/README.md) | P / I（DRM 条件） | headless failed 边界及可选 hardware LUT 路径 |
+| [wlr-gamma-control-unstable-v1](wlr-gamma-control-unstable-v1/README.md) | P / I（DRM 条件） | headless failed 边界及实测 seatd 会话可用后的 hardware LUT 提交 |
 | [wlr-layer-shell-unstable-v1](wlr-layer-shell-unstable-v1/README.md) | P / E | layer surface 的状态、container、焦点、独占区扩大对拖拽窗口及 v5 `exclusive_edge` 的影响；`get_popup` 嵌套子菜单的 `xdg_positioner` 约束翻转与 `reposition`；output 移除时的迁移/closed、主屏清空、所有权清理与重新接入 |
-| [wlr-output-management-unstable-v1](wlr-output-management-unstable-v1/README.md) | P / E | 真实 output configuration、位置、transform、scale |
+| [wlr-output-management-unstable-v1](wlr-output-management-unstable-v1/README.md) | P / E | 真实 output configuration、位置、transform、scale、过期 serial、双屏部分提交回滚及后续启用 |
 | [wlr-output-power-management-unstable-v1](wlr-output-power-management-unstable-v1/README.md) | P / E | output enable/disable 的生产状态回读 |
 | [wlr-virtual-pointer-unstable-v1](wlr-virtual-pointer-unstable-v1/README.md) | 接入完成；client 待补 | native virtual pointer 的生产 seat 接入 |
 
@@ -141,7 +141,7 @@ request stub 算作 request 覆盖；生成的 client-protocol 文件本身不�
 | prelaunch-splash-v2 | 3 / 3 | 创建、关闭；真实 splash wrapper 加入/离开 workspace | splash QML 最终可见性、纹理和像素 |
 | screensaver-v1 | 2 / 3 | 真实 ext-idle 被 inhibit/uninhibit 改变 | 显式 `destroy` request、实际锁屏 UI |
 | shortcut-manager-v3 | 6 / 9 | `bind_failure`、`captured`、`activated`；真实 virtual keyboard 输入链 | swipe、hold、`unbind` 的业务分支；物理键盘 |
-| output-group-manager-v1 | 25 / 25 | 分组创建/镜像/解散、`set_source`/`add_output`/`remove_output` 的 uuid 与占用校验、promotion 生命周期 | 跨进程持久化、真实显示器内容一致性 |
+| output-group-manager-v1 | 9 / 9 | 分组创建/镜像/解散、uuid 与占用校验、双组切源时窗口迁移、源屏晋升、镜像模式/旋转/缩放/刷新率、重复配置与单屏禁用 | 跨进程持久化、真实显示器内容一致性 |
 | wallpaper-color-v1 | 3 / 3 | `output_color` 订阅与去重 | 真实壁纸分析来源、壁纸应用后的 output 色彩变化 |
 | wallpaper-manager-unstable-v1 | 4 / 5 | `failed/changed`；`set_image_source` 与 wallpaper shell/output 关联 | `set_video_source`、实际映射/QML 接入、媒体解码失败、最终 output 像素 |
 | wallpaper-shell-unstable-v1 | 5 / 6 | notifier add/remove、play/pause/slow-down；wallpaper shell 资源生命周期 | `ready` 的实际 owner 映射路径、`position/set_playback_rate` event payload、媒体播放和最终 output 像素 |

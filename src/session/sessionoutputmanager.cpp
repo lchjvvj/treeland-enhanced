@@ -19,8 +19,6 @@
 #include <woutput.h>
 #include <wbackend.h>
 
-#include <QSet>
-
 SessionOutputManager::SessionOutputManager(TreelandConfig *config, ConfigProvider outputConfiguration,
                                          DesktopSurfaceModel *surfaces, SessionOutputChannel *channel,
                                          OutputManager *hardware, WBackend *backend,
@@ -169,31 +167,15 @@ void SessionOutputManager::applyColor(Output *output, qreal brightness, uint32_t
 
 void SessionOutputManager::publishConfiguration()
 {
-    if (!configurationReady(m_config))
+    // Physical heads emit their changes separately. Do not advertise a
+    // partial layout (or advance the serial) while another head can fail.
+    // The transaction emits configurationChanged after commit or rollback.
+    if (!configurationReady(m_config) || m_hardware->applyingConfiguration())
         return;
-    QList<WOutputState> states;
-    QSet<WOutput *> seen;
+    const auto states = m_hardware->committedOutputStates();
     for (auto *output : m_hardware->outputs()) {
-        auto *physical = output->output();
-        if (!physical || seen.contains(physical))
-            continue;
-
-        seen.insert(physical);
-        auto *native = physical->handle();
-        const auto position = physical->position();
-        states.append(WOutputState {
-            .output = physical,
-            .enabled = physical->isEnabled(),
-            .mode = native->current_mode,
-            .x = position.x(),
-            .y = position.y(),
-            .customModeSize = QSize(native->width, native->height),
-            .customModeRefresh = native->refresh,
-            .transform = physical->orientation(),
-            .scale = physical->scale(),
-            .adaptiveSyncEnabled = native->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED
-        });
-        outputState(output)->arrangeLayerSurfaces();
+        if (output->output() && output->isSource())
+            outputState(output)->arrangeLayerSurfaces();
     }
     m_protocol->setOutputStates(states);
     Q_EMIT desktopGeometryChanged();

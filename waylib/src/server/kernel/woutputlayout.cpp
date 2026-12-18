@@ -109,7 +109,11 @@ void WOutputLayout::move(WOutput *output, const QPoint &pos)
     Q_ASSERT(d->outputs.contains(output));
     Q_ASSERT(output->layout());
 
-    if (output->position() == pos)
+    // A client may explicitly pin an auto-placed output at its current
+    // position. Leaving it automatic lets the next head's mode/scale change
+    // move this one again, after its viewport was already configured.
+    auto *entry = wlr_output_layout_get(d->handle(), output->handle());
+    if (entry && !entry->auto_configured && output->position() == pos)
         return;
 
     wlr_output_layout_add(d->handle(), output->handle(), pos.x(), pos.y());

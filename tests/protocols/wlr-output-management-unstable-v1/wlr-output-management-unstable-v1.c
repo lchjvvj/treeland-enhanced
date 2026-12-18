@@ -12,10 +12,16 @@
 
 extern void output_management_read_server_state(void *data);
 extern void output_management_render(void *data);
+extern void output_management_add_second(void *data);
+extern void output_management_interrupt_next_apply(void *data);
 
 struct output_events {
     struct zwlr_output_head_v1 *head;
     struct zwlr_output_mode_v1 *mode;
+    struct zwlr_output_head_v1 *second;
+    struct zwlr_output_mode_v1 *second_mode;
+    int second_enabled;
+    int second_enable_events;
     uint32_t serial;
     int manager_done_count;
     int manager_finished_count;
@@ -63,17 +69,23 @@ static void head_physical_size(void *data, struct zwlr_output_head_v1 *head, int
 
 static void head_mode(void *data, struct zwlr_output_head_v1 *head, struct zwlr_output_mode_v1 *mode)
 {
-    (void)head;
     struct output_events *events = data;
-    events->mode = mode;
+    if (head == events->second)
+        events->second_mode = mode;
+    else
+        events->mode = mode;
     zwlr_output_mode_v1_add_listener(mode, &mode_listener, events);
 }
 
 static void head_enabled(void *data, struct zwlr_output_head_v1 *head, int32_t enabled)
 {
-    (void)head;
-    (void)enabled;
-    ((struct output_events *)data)->head_enabled_count++;
+    struct output_events *events = data;
+    if (head == events->second) {
+        events->second_enabled = enabled;
+        if (enabled)
+            events->second_enable_events++;
+    }
+    events->head_enabled_count++;
 }
 
 static void head_current_mode(void *data, struct zwlr_output_head_v1 *head, struct zwlr_output_mode_v1 *mode)
@@ -196,7 +208,10 @@ static void manager_head(void *data, struct zwlr_output_manager_v1 *manager,
 {
     (void)manager;
     struct output_events *events = data;
-    events->head = head;
+    if (events->head)
+        events->second = head;
+    else
+        events->head = head;
     zwlr_output_head_v1_add_listener(head, &head_listener, events);
 }
 
@@ -408,18 +423,108 @@ int protocol_test_run(const char *socket_name)
         goto done;
 
     stage = 12;
+    // Bind a second, initially disabled head while keeping the old serial.
+    uint32_t old_serial = events.serial;
+    int added = 0;
+    if (!invoke_on_server_thread(output_management_add_second, &added) || !added)
+        goto done;
+    while (!events.second || events.serial == old_serial) {
+        if (wl_display_dispatch(connection.display) < 0)
+            goto done;
+    }
+    if (events.second_enabled || !read_server_state(&state) || state.output_count != 2
+        || state.second_enabled)
+        goto done;
+
+    stage = 13;
+    int before = state.request_count;
+    int original_scale = state.second_scale_milli;
+    configuration = zwlr_output_manager_v1_create_configuration(manager, old_serial);
+    zwlr_output_configuration_v1_add_listener(configuration, &configuration_listener, &events);
+    zwlr_output_configuration_v1_disable_head(configuration, events.head);
+    zwlr_output_configuration_v1_disable_head(configuration, events.second);
+    zwlr_output_configuration_v1_apply(configuration);
+    if (wl_display_roundtrip(connection.display) < 0 || events.configuration_cancelled_count != 1
+        || events.configuration_succeeded_count != 4 || events.configuration_failed_count
+        || !read_server_state(&state) || state.request_count != before || !state.enabled)
+        goto done;
+    zwlr_output_configuration_v1_destroy(configuration);
+
+    stage = 14;
+    if (!invoke_on_server_thread(output_management_interrupt_next_apply, NULL))
+        goto done;
+    configuration = create_enabled_configuration(manager, &events, 24, 36, WL_OUTPUT_TRANSFORM_NORMAL,
+                                                 wl_fixed_from_double(1.5));
+    if (!configuration)
+        goto done;
+    struct zwlr_output_configuration_head_v1 *second =
+        zwlr_output_configuration_v1_enable_head(configuration, events.second);
+    zwlr_output_configuration_head_v1_set_custom_mode(second, 1280, 720, 0);
+    zwlr_output_configuration_head_v1_set_position(second, 1304, 36);
+    zwlr_output_configuration_head_v1_set_scale(second, wl_fixed_from_int(2));
+    zwlr_output_configuration_v1_apply(configuration);
+    while (events.configuration_succeeded_count == 4 && !events.configuration_failed_count
+           && events.configuration_cancelled_count == 1) {
+        if (wl_display_dispatch(connection.display) < 0)
+            goto done;
+    }
+    zwlr_output_configuration_v1_destroy(configuration);
+    stage = 15;
+    if (wl_display_roundtrip(connection.display) < 0 || !read_server_state(&state)
+        || events.configuration_succeeded_count != 4 || events.configuration_failed_count != 1
+        || events.configuration_cancelled_count != 1 || events.second_enable_events
+        || state.second_enables != 1 || state.second_disables != 1 || state.second_enabled
+        || state.second_scale_milli != original_scale
+        || !state.enabled || state.x || state.y || state.scale_milli != 1000 || state.pending_state)
+        goto done;
+
+    stage = 16;
+    // The client can submit a different layout after the rejection. It must
+    // see the newly enabled head and its mode exactly once.
+    configuration = create_enabled_configuration(manager, &events, 0, 0, WL_OUTPUT_TRANSFORM_NORMAL,
+                                                 wl_fixed_from_double(1.25));
+    if (!configuration)
+        goto done;
+    second = zwlr_output_configuration_v1_enable_head(configuration, events.second);
+    zwlr_output_configuration_head_v1_set_custom_mode(second, 1280, 720, 0);
+    zwlr_output_configuration_head_v1_set_position(second, 1536, 0);
+    zwlr_output_configuration_head_v1_set_scale(second, wl_fixed_from_double(1.5));
+    zwlr_output_configuration_v1_apply(configuration);
+    if (wl_display_roundtrip(connection.display) < 0
+        || !invoke_on_server_thread(output_management_render, NULL))
+        goto done;
+    while (events.configuration_succeeded_count == 4 && events.configuration_failed_count == 1
+           && events.configuration_cancelled_count == 1) {
+        if (wl_display_dispatch(connection.display) < 0)
+            goto done;
+    }
+    zwlr_output_configuration_v1_destroy(configuration);
+    if (wl_display_roundtrip(connection.display) < 0 || !read_server_state(&state)
+        || events.configuration_succeeded_count != 5 || events.configuration_failed_count != 1
+        || events.configuration_cancelled_count != 1 || events.second_enable_events != 1
+        || !events.second_mode || !events.second_enabled || !state.second_enabled
+        || state.second_scale_milli != 1500 || state.scale_milli != 1250 || state.pending_state)
+        goto done;
+
+    stage = 17;
     zwlr_output_manager_v1_stop(manager);
     if (wl_display_roundtrip(connection.display) < 0 || events.manager_finished_count != 1)
         goto done;
 
     if (events.mode)
         zwlr_output_mode_v1_release(events.mode);
+    if (events.second_mode)
+        zwlr_output_mode_v1_release(events.second_mode);
+    zwlr_output_head_v1_release(events.second);
     zwlr_output_head_v1_release(events.head);
     result = 0;
 
 done:
     if (result) {
         read_server_state(&state);
+        fprintf(stderr, "second head: enabled=%d enable-events=%d physical=%d enables=%d disables=%d scale-milli=%d\n",
+                events.second_enabled, events.second_enable_events, state.second_enabled,
+                state.second_enables, state.second_disables, state.second_scale_milli);
         fprintf(stderr,
                 "wlr-output-management failure at stage %d: serial=%u events=(head=%p mode=%p done=%d finished=%d name=%d description=%d enabled=%d current-mode=%d position=%d transform=%d scale=%d adaptive-sync=%d mode-size=%d mode-refresh=%d succeeded=%d failed=%d cancelled=%d) server=(outputs=%d enabled=%d position=%d,%d transform=%d scale-milli=%d pending=%d/%d/%d request=%d/%d/%d/%d)\n",
                 stage, events.serial, (void *)events.head, (void *)events.mode,

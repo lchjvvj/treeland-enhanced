@@ -36,10 +36,10 @@ FocusScope {
     required property QtObject outputItem
     visible: true
 
-    x: outputItem.x
-    y: outputItem.y
-    width: outputItem.width
-    height: outputItem.height
+    x: outputItem?.x ?? 0
+    y: outputItem?.y ?? 0
+    width: outputItem?.width ?? 0
+    height: outputItem?.height ?? 0
 
     palette.windowText: Qt.rgba(1.0, 1.0, 1.0, 1.0)
 

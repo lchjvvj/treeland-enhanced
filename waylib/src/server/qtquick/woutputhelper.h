@@ -96,6 +96,12 @@ public:
     void rejectPendingCommit();
     bool setExtraState(ExtraState state);
     ExtraState extraState() const;
+    // Make the next real commit a full modeset.  Used when the kernel CRTC
+    // may have been left on a different mode by a VT switch or fbcon.
+    void forceModeset();
+    // True when the kernel CRTC mode differs from the output's cached mode.
+    // Non-DRM outputs and outputs whose CRTC cannot be queried return false.
+    bool kernelModeOutOfSync() const;
 
     bool contentIsDirty() const;
     bool needsFrame() const;

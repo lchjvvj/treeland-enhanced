@@ -239,6 +239,8 @@ private:
     // Rotate the QML viewport to match an output transform. The buffer is
     // rotated at scanout, so the viewport carries the opposing rotation.
     void setViewportRotation(WOutput::Transform transform);
+    CommitColorResult finishColorCommit(OutputConfig *target, bool success,
+                                        qreal brightness, uint32_t colorTemperature);
 
     std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const;
     void unconstrainPopupSurface(SurfaceWrapper *surface);

@@ -903,8 +903,10 @@ int protocol_test_run(const char *socket_name)
             && state.inactive_surfaces_stopped,
             "logical outputs isolate panel placement and exclusive zones");
 
-    REQUIRE(invoke_on_server_thread(isolation_switch_b, NULL), "activate session B");
+    int discarded_scale = 0;
+    REQUIRE(invoke_on_server_thread(isolation_switch_b, &discarded_scale), "activate session B");
     switched = 1;
+    REQUIRE(discarded_scale, "discard uncommitted scale when activating session B");
     REQUIRE(invoke_on_server_thread(isolation_read, &state)
             && state.a_current_workspace == 1 && state.b_current_workspace == 0 && state.active_managers
             && state.a_shortcut && state.b_shortcut && !state.foreign_shortcut

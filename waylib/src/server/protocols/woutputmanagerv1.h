@@ -28,6 +28,9 @@ struct WAYLIB_SERVER_EXPORT WOutputState
     Q_PROPERTY(bool adaptive_sync_enabled MEMBER adaptiveSyncEnabled)
 
 public:
+    static WOutputState fromOutput(WOutput *output);
+    bool operator==(const WOutputState &) const = default;
+
     WOutput *output;
     bool enabled;
     wlr_output_mode *mode;

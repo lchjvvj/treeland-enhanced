@@ -14,9 +14,7 @@
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
-namespace {
-
-WOutputState outputState(WOutput *output)
+WOutputState WOutputState::fromOutput(WOutput *output)
 {
     const auto *wlrOutput = output->handle();
     const QPoint position = output->position();
@@ -34,8 +32,6 @@ WOutputState outputState(WOutput *output)
         .adaptiveSyncEnabled =
             wlrOutput->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED
     };
-}
-
 }
 
 class Q_DECL_HIDDEN WOutputManagerV1Private : public WObjectPrivate
@@ -207,7 +203,7 @@ void WOutputManagerV1::newOutput(WOutput *output)
     if (std::any_of(d->stateList.cbegin(), d->stateList.cend(),
                     [output](const WOutputState &state) { return state.output == output; }))
         return;
-    d->stateList.append(outputState(output));
+    d->stateList.append(WOutputState::fromOutput(output));
     d->observedOutputs.append(output);
     connect(output, &QObject::destroyed, this, [this, output] { removeOutput(output); });
     connect(output, &WOutput::enabledChanged,
@@ -229,7 +225,7 @@ void WOutputManagerV1::syncOutputStates()
 {
     W_D(WOutputManagerV1);
     for (auto &state : d->stateList)
-        state = outputState(state.output);
+        state = WOutputState::fromOutput(state.output);
 
     updateConfig();
 }

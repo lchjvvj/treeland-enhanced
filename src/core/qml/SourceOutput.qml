@@ -99,6 +99,14 @@ OutputItem {
         function rotationOutput(orientation) {
             setTransform.stop()
 
+            // A resolution/scale-only request (or a rollback) must also
+            // cancel any transform still queued for the animation midpoint.
+            if (orientation === output?.orientation) {
+                rotationAnimator.complete()
+                rotation = rotationAngle(orientation)
+                return
+            }
+
             if (!(WaylandServer.config?.animationOutputRotation ?? true)) {
                 // Apply the visual value and the real transform together instead
                 // of waiting for the half-way timer.

@@ -212,6 +212,7 @@ public:
     inline void init() {
         // TODO: pre update scale after WOutputHelper::setScale
         QObject::connect(outputViewport()->output(), &WOutput::scaleChanged, this, &OutputHelper::updateSceneDPR);
+        QObject::connect(outputViewport()->output(), &WOutput::enabledChanged, this, &OutputHelper::updateSceneDPR);
         QObject::connect(outputViewport(), &WOutputViewport::devicePixelRatioChanged, this, [this] {
             // The plane's allocation can stay the same while the rasterized
             // cursor changes size. Do not reuse it even for a direct move.
@@ -2370,6 +2371,7 @@ void WOutputRenderWindowPrivate::init(OutputHelper *helper)
     QObject::connect(helper->outputViewport(), &WOutputViewport::dependsChanged, helper, [this, helper] {
         helper->invalidateContents();
         sortOutputs();
+        updateSceneDPR();
         helper->update();
     });
 
@@ -2506,15 +2508,26 @@ void WOutputRenderWindowPrivate::updateSceneDPR()
         return;
     }
 
-    qreal maxDPR = 0.0;
-
+    qreal maxDPR = 1.0;
     for (auto o : std::as_const(outputs)) {
-        if (o->outputViewport()->output()->scale() > maxDPR)
-            maxDPR = o->outputViewport()->output()->scale();
+        // A mirror samples its producer's texture at its own panel DPR.
+        // It must not rescale the desktop or the X11 coordinate space.
+        const auto *viewport = o->outputViewport();
+        const auto *output = viewport->output();
+        if (output && output->isEnabled() && viewport->depends().isEmpty())
+            maxDPR = qMax(maxDPR, qreal(output->scale()));
     }
+    if (qFuzzyCompare(maxDPR, platformWindow->devicePixelRatio()))
+        return;
 
     setSceneDevicePixelRatio(maxDPR);
     Q_EMIT q->effectiveDevicePixelRatioChanged(maxDPR);
+    // The change can arrive inside commit(), before resetState() clears
+    // the dirty bit. Refresh shared glyph/texture resources on the next sync.
+    for (auto *helper : std::as_const(outputs)) {
+        if (helper->willBeEnabled())
+            QMetaObject::invokeMethod(helper, &WOutputHelper::update, Qt::QueuedConnection);
+    }
 }
 
 void WOutputRenderWindowPrivate::sortOutputs()

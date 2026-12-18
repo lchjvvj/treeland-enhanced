@@ -41,6 +41,14 @@ struct output_group_server_state {
     int is_source[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
     int is_copy[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
     int proxy_index[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
+    int width[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
+    int height[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
+    int refresh[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
+    int transform[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
+    int scale_milli[OUTPUT_GROUP_TEST_MAX_OUTPUTS];
+    int mirror_replaced;
+    int mirror_entered_layout;
+    int scene_dpr_milli;
     char uuids[OUTPUT_GROUP_TEST_MAX_OUTPUTS][OUTPUT_GROUP_TEST_MAX_NAME];
     char names[OUTPUT_GROUP_TEST_MAX_OUTPUTS][OUTPUT_GROUP_TEST_MAX_NAME];
     char group_names[OUTPUT_GROUP_TEST_MAX_TEXT];

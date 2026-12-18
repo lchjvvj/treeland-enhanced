@@ -18,6 +18,9 @@ int g_requestCount = 0;
 int g_lastRequestTest = -1;
 int g_lastRequestTransform = -1;
 int g_lastRequestScaleMilli = -1;
+QPointer<WOutput> g_second;
+int g_secondEnableCount = 0;
+int g_secondDisableCount = 0;
 }
 
 void protocol_test_setup(WaylandServer *server)
@@ -48,11 +51,42 @@ extern "C" void output_management_render(void *)
     WaylandServer::instance()->window()->render(viewport, true);
 }
 
+extern "C" void output_management_add_second(void *data)
+{
+    auto *server = WaylandServer::instance();
+    g_second = add_headless_output(server->backend(), false, 1280, 720);
+    *static_cast<int *>(data) = g_second != nullptr;
+}
+
+extern "C" void output_management_interrupt_next_apply(void *)
+{
+    auto *server = WaylandServer::instance();
+    auto *manager = find_server_interface<WOutputManagerV1>(server);
+    QObject::connect(g_second, &WOutput::enabledChanged, server, [] {
+        if (g_second->isEnabled())
+            ++g_secondEnableCount;
+        else
+            ++g_secondDisableCount;
+    });
+    // The newly enabled head renders synchronously. Interrupt the original
+    // head's next frame as a session change would, after its sibling committed.
+    QObject::connect(manager, &WOutputManagerV1::requestTestOrApply, server, [server] {
+        auto *window = server->window();
+        QObject::connect(window, &QQuickWindow::afterRendering, window,
+                         &WOutputRenderWindow::invalidateOutputContents, Qt::SingleShotConnection);
+        output_management_render(nullptr);
+    }, Qt::SingleShotConnection);
+}
+
 extern "C" void output_management_read_server_state(void *data)
 {
     output_management_server_state state {};
     const auto outputs = WaylandServer::instance()->rootSurfaceContainer()->outputs();
     state.output_count = outputs.size();
+    state.second_enabled = g_second && g_second->isEnabled();
+    state.second_scale_milli = g_second ? qRound(g_second->scale() * 1000) : 0;
+    state.second_enables = g_secondEnableCount;
+    state.second_disables = g_secondDisableCount;
 
     if (!outputs.isEmpty()) {
         auto *output = outputs.constFirst()->output();

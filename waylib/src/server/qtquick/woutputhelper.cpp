@@ -16,6 +16,9 @@
 #include <platformplugin/qwlrootsintegration.h>
 #include <platformplugin/qwlrootscreen.h>
 
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
 #include <QWindow>
 #include <QQuickWindow>
 #include <algorithm>
@@ -36,6 +39,7 @@ public:
         , output(output)
         , outputWindow(new QW::Window)
         , contentIsDirty(c)
+        , forceModeset(true)
     {
         wlr_output_state_init(&state);
 
@@ -88,6 +92,18 @@ public:
     WRenderHelper *renderHelper = nullptr;
 
     uint contentIsDirty:1;
+    // The first commit of a helper must resynchronize the kernel CRTC mode.
+    // After a VT switch, fbcon may leave the CRTC on a different mode than the
+    // output's cached current_mode. A buffer/color-only commit then contains an
+    // implicit mode change without DRM_MODE_ATOMIC_ALLOW_MODESET, which the
+    // kernel rejects with EINVAL ("requires full modeset").
+    uint forceModeset:1;
+    // Set while one post-commit resync is in flight, so a kernel that refuses
+    // the requested mode cannot turn every commit into another modeset.
+    bool modeResyncPending = false;
+
+    bool kernelModeMismatch() const;
+    bool queryKernelMode(int *width, int *height, int *refresh) const;
 
     struct CommitJobEntry {
         std::function<void(bool, WOutputHelper::ExtraState)> jobWithState;
@@ -173,6 +189,77 @@ wlr_buffer *WOutputHelperPrivate::acquireBuffer(wlr_swapchain **sc)
     if (!ok)
         return nullptr;
     return wlr_swapchain_acquire(*sc);
+}
+
+bool WOutputHelperPrivate::queryKernelMode(int *width, int *height, int *refresh) const
+{
+    if (!output)
+        return false;
+
+    wlr_output *wlrOutput = qwoutput();
+    if (!wlrOutput || !wlr_output_is_drm(wlrOutput) || !wlrOutput->backend)
+        return false;
+
+    const int drmFd = wlr_backend_get_drm_fd(wlrOutput->backend);
+    if (drmFd < 0)
+        return false;
+
+    drmModeConnector *connector = drmModeGetConnector(drmFd, wlr_drm_connector_get_id(wlrOutput));
+    if (!connector)
+        return false;
+    if (connector->connection != DRM_MODE_CONNECTED || connector->encoder_id == 0) {
+        drmModeFreeConnector(connector);
+        return false;
+    }
+
+    drmModeEncoder *encoder = drmModeGetEncoder(drmFd, connector->encoder_id);
+    const uint32_t crtcId = encoder ? encoder->crtc_id : 0;
+    if (encoder)
+        drmModeFreeEncoder(encoder);
+    drmModeFreeConnector(connector);
+    if (crtcId == 0)
+        return false;
+
+    drmModeCrtc *crtc = drmModeGetCrtc(drmFd, crtcId);
+    if (!crtc)
+        return false;
+
+    const bool valid = crtc->mode_valid;
+    *width = crtc->mode.hdisplay;
+    *height = crtc->mode.vdisplay;
+    *refresh = crtc->mode.vrefresh;
+    drmModeFreeCrtc(crtc);
+    return valid;
+}
+
+bool WOutputHelperPrivate::kernelModeMismatch() const
+{
+    if (!output)
+        return false;
+
+    wlr_output *wlrOutput = qwoutput();
+    if (!wlrOutput)
+        return false;
+
+    int kernelWidth = 0;
+    int kernelHeight = 0;
+    int kernelRefresh = 0;
+    if (!queryKernelMode(&kernelWidth, &kernelHeight, &kernelRefresh))
+        return false;
+
+    if (wlrOutput->current_mode) {
+        if (kernelWidth != wlrOutput->current_mode->width
+            || kernelHeight != wlrOutput->current_mode->height) {
+            return true;
+        }
+        if (kernelRefresh > 0 && wlrOutput->current_mode->refresh > 0
+            && qAbs(wlrOutput->current_mode->refresh - kernelRefresh * 1000) > 1000) {
+            return true;
+        }
+        return false;
+    }
+
+    return kernelWidth != wlrOutput->width || kernelHeight != wlrOutput->height;
 }
 
 WOutputHelper::WOutputHelper(WOutput *output, bool contentIsDirty, QObject *parent)
@@ -428,6 +515,15 @@ bool WOutputHelper::commitPrepared(wlr_buffer *expected, bool *accepted)
         }
     }
 
+    // Mode and enabled changes require a full modeset; the wlroots setters set
+    // this flag already, but keep it explicit for callers that fill the state
+    // directly. The kernel CRTC may also have been left on a different mode by
+    // fbcon, so the flag is forced after a failed commit.
+    if (state.committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED))
+        state.allow_reconfiguration = true;
+    if (Q_UNLIKELY(d->forceModeset))
+        state.allow_reconfiguration = true;
+
     const bool modesetCommit = state.allow_reconfiguration;
     const bool enabledAfterCommit = (state.committed & WLR_OUTPUT_STATE_ENABLED)
         ? state.enabled
@@ -473,6 +569,37 @@ bool WOutputHelper::commitPrepared(wlr_buffer *expected, bool *accepted)
         qCWarning(lcWlOutputHelper) << "Overlay rejected at commit, retrying in software on" << d->output->name();
     }
     wlr_output_state_finish(&state);
+
+    if (ok) {
+        d->forceModeset = false;
+        if (modesetCommit && enabledAfterCommit) {
+            if (!d->kernelModeMismatch()) {
+                d->modeResyncPending = false;
+            } else if (!d->modeResyncPending) {
+                // The commit was accepted but the kernel CRTC still runs at a
+                // different mode. Retry once with ALLOW_MODESET and the frame
+                // that was just rendered; do not loop if the mode is refused.
+                qCWarning(lcWlOutputHelper) << "Kernel CRTC mode of output" << d->output->name()
+                                            << "does not match" << d->output->size()
+                                            << "- retrying with a full modeset";
+                d->modeResyncPending = true;
+                d->forceModeset = true;
+                wlr_output_schedule_frame(d->qwoutput());
+            } else {
+                qCCritical(lcWlOutputHelper) << "Kernel CRTC mode of output" << d->output->name()
+                                             << "still does not match after a full modeset";
+                d->modeResyncPending = false;
+            }
+        }
+    } else if (!committedExtraState) {
+        // A plain redraw after a VT switch can encounter the fbcon mode.
+        // Resync the committed mode only. Rejected configurations are final.
+        d->forceModeset = true;
+        if (!d->modeResyncPending) {
+            d->modeResyncPending = true;
+            wlr_output_schedule_frame(d->qwoutput());
+        }
+    }
 
     for (const auto &entry : afterJobs) {
         entry.jobWithState(ok, committedExtraState);
@@ -544,6 +671,18 @@ WOutputHelper::ExtraState WOutputHelper::extraState() const
 {
     W_DC(WOutputHelper);
     return d->extraState;
+}
+
+void WOutputHelper::forceModeset()
+{
+    W_D(WOutputHelper);
+    d->forceModeset = true;
+}
+
+bool WOutputHelper::kernelModeOutOfSync() const
+{
+    W_DC(WOutputHelper);
+    return d->kernelModeMismatch();
 }
 
 bool WOutputHelper::testCommit()

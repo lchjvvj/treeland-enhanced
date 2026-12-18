@@ -5,6 +5,10 @@
 
 struct output_management_server_state {
     int output_count;
+    int second_enabled;
+    int second_scale_milli;
+    int second_enables;
+    int second_disables;
     int x;
     int y;
     int enabled;

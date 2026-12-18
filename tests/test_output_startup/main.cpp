@@ -19,6 +19,7 @@
 #include <wcursor.h>
 #include <woutput.h>
 #include <woutputlayout.h>
+#include <woutputviewport.h>
 #include <wscopedvalue.h>
 #include <wlr_all.h>
 
@@ -445,6 +446,19 @@ private Q_SLOTS:
         QCOMPARE(wout->scale(), 1.5);
         QCOMPARE(wout->orientation(), WOutput::Transform::R90);
         QCOMPARE(added->geometry().topLeft(), QPointF(2000, 0));
+
+        // A backend can renegotiate the mode without going through the
+        // output-management request path. The viewport is in unrotated pixels.
+        auto *viewport = added->screenViewport();
+        QVERIFY(viewport);
+        const qreal rotation = viewport->rotation();
+        WOutputStateGuard state;
+        wlr_output_state_set_custom_mode(state.get(), 1536, 864, 60000);
+        QVERIFY(wlr_output_commit_state(wout->handle(), state.get()));
+        QCOMPARE(wout->size(), QSize(1536, 864));
+        QCOMPARE(viewport->size(), QSizeF(1024, 576));
+        QCOMPARE(added->geometry(), QRectF(2000, 0, 576, 1024));
+        QCOMPARE(viewport->rotation(), rotation);
     }
 
     void extensionToCopyModeRemovesMirrorFromLayoutAndClampsCursor()
@@ -710,6 +724,14 @@ private Q_SLOTS:
         QCOMPARE(server->globalConfig()->primaryOutputId(), out1Id);
 
         // A. set_source from out3 to out4: runtime primary follows out4.
+        // A role change must never power-cycle a connected output, including
+        // the mirror that stays in the group but changes its source.
+        auto *mirror = outputManager->findOutputByUuid(QString::fromLatin1(kUuid1));
+        QVERIFY(mirror && !mirror->isSource() && mirror->output());
+        auto *wout1 = mirror->output();
+        QSignalSpy mirrorEnabled(wout1, &WOutput::enabledChanged);
+        QSignalSpy promotedEnabled(wout4, &WOutput::enabledChanged);
+        const auto promotedScale = wout4->scale();
         const qlonglong newerSourceTime = QDateTime::currentMSecsSinceEpoch() + 10000;
         outputManager->writeOutputGroupMembership(
             out4Uuid, groupName, newerSourceTime, newerSourceTime);
@@ -726,6 +748,9 @@ private Q_SLOTS:
             5s);
         QCOMPARE(root->primaryOutput(), outputManager->findOutputByUuid(out4Uuid));
         QCOMPARE(server->globalConfig()->primaryOutputId(), out1Id);
+        QCOMPARE(mirrorEnabled.count(), 0);
+        QCOMPARE(promotedEnabled.count(), 0);
+        QCOMPARE(wout4->scale(), promotedScale);
 
         // B. Disable current source (out4): runtime primary moves to promoted
         // source out3 (never unrelated out2), keeping config on out1Id.

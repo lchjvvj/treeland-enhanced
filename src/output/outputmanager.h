@@ -74,6 +74,7 @@ public:
     // finishes the primary output is only the first one reported, not the
     // configured one.
     bool initialOutputScanFinished() const { return m_initialOutputScanFinished; }
+    bool applyingConfiguration() const { return m_pendingOutputConfig.config != nullptr; }
     void setBackend(WAYLIB_SERVER_NAMESPACE::WBackend *backend);
     void setOutputGroupInterface(OutputGroupManagerInterfaceV1 *interface);
     void setGammaControlManager(wlr_gamma_control_manager_v1 *manager);
@@ -87,6 +88,7 @@ public:
     Output *outputFor(WAYLIB_SERVER_NAMESPACE::WOutput *output) const;
     Output *outputAtCursor() const;
     const QList<Output *> &outputs() const;
+    QList<WAYLIB_SERVER_NAMESPACE::WOutputState> committedOutputStates() const;
     void requestAdditionalOutputs();
     void applyMode(Mode mode);
     void wakePoweredOffOutputs();
@@ -180,22 +182,15 @@ private:
     void restoreOutputConfig(WAYLIB_SERVER_NAMESPACE::WOutput *output,
                              Output *outputObject);
     void restoreExtensionOutput(Output *outputObject);
-    void handleOutputCommit(bool success,
-                            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState committedState,
-                            wlr_output_configuration_v1 *pendingConfig,
-                            quint64 generation,
-                            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState extraState,
-                            WAYLIB_SERVER_NAMESPACE::WOutputRenderWindow *renderWindow,
-                            WAYLIB_SERVER_NAMESPACE::WOutputViewport *viewport,
-                            QPointer<WAYLIB_SERVER_NAMESPACE::WOutput> output,
-                            QPoint outputPosition,
-                            bool enabled,
-                            bool statelessMirror = false);
+    void cancelPendingConfiguration();
+    void stageOutputConfiguration(QList<WAYLIB_SERVER_NAMESPACE::WOutputState> states);
+    void restoreCommittedOutputs();
+    void handleOutputCommit(quint64 generation, qsizetype index, bool success,
+                            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState committedState);
     int indexOf(WAYLIB_SERVER_NAMESPACE::WOutput *output) const;
     Output *findOutputByName(const QString &name) const;
     Output *findOutputById(const QString &id) const;
     void allowNonDrmOutputAutoChangeMode(WAYLIB_SERVER_NAMESPACE::WOutput *output);
-    void enableAllOutputs();
     void restoreExtensionModeFromConfig();
     void finishInitialOutputScanIfReady();
     Output *findFirstAvailableOutput(Output *excludeOutput) const;
@@ -206,7 +201,7 @@ private:
     RootSurfaceContainer *m_rootContainer = nullptr;
     TreelandConfig *const m_config;
     QPointer<Session> m_session;
-    quint64 m_sessionGeneration = 0;
+    quint64 m_configurationGeneration = 0;
     WAYLIB_SERVER_NAMESPACE::WOutputRenderWindow *m_renderWindow = nullptr;
     WAYLIB_SERVER_NAMESPACE::WBackend *m_backend = nullptr;
     WAYLIB_SERVER_NAMESPACE::WXdgOutputManager *m_xwaylandOutputManager = nullptr;
@@ -260,6 +255,12 @@ private:
 
     struct PendingOutputConfig
     {
+        struct Head {
+            QPointer<WAYLIB_SERVER_NAMESPACE::WOutputHelper> helper;
+            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState staged;
+            WAYLIB_SERVER_NAMESPACE::WOutputState previous;
+            bool committed = false;
+        };
         wlr_output_configuration_v1 *config = nullptr;
         QPointer<WAYLIB_SERVER_NAMESPACE::WOutputManagerV1> protocol;
         QPointer<Session> owner;
@@ -269,14 +270,14 @@ private:
         // rewritten (new mode/scale/transform/adaptive-sync) but the position
         // stays untouched because a mirror is not in the layout.
         QSet<WAYLIB_SERVER_NAMESPACE::WOutput *> statelessMirrors;
+        QList<Head> heads;
         int pendingCommits = 0;
         bool allSuccess = true;
+        bool restoring = false;
         std::optional<PlacementInhibitor> placementInhibitor;
     };
     PendingOutputConfig m_pendingOutputConfig;
 
-    void onOutputCommitFinished(wlr_output_configuration_v1 *config, bool success);
-    // The single exit of an apply: answers the client and stores the applied
-    // state. Every path that ends a pending configuration goes through here.
+    // Publish the completed transaction and persist only successful changes.
     void answerPendingConfiguration(bool ok);
 };
