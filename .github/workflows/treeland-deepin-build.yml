@@ -26,8 +26,7 @@ jobs:
           # echo "deb https://repo.odata.cc/deepin25/ Deepin_25 main" >> /etc/apt/sources.list.d/better.list
           echo "deb [trusted=yes] https://proposed-packages.deepin.com/beige-testing unstable/crimson main commercial community" >> /etc/apt/sources.list
           echo "deb [trusted=yes] https://ci.deepin.com/repo/obs/deepin:/CI:/TestingIntegration:/test-integration-pr-4863/testing/ ./" >> /etc/apt/sources.list.d/qt-a.list
-          echo "deb [trusted=yes] https://ci.deepin.com/repo/obs/deepin:/CI:/TestingIntegration:/test-integration-pr-4863:/community/testing/ ./" >> /etc/apt/sources.list.d/qt-b.list
-
+         
           apt-get update
           # `devscripts` was only needed for `mk-build-deps`, which is no
           # longer used. `dpkg-dev` is what we actually need:
