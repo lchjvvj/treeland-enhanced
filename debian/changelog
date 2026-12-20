@@ -1,4 +1,4 @@
-treeland (0.12.5) unstable; urgency=medium
+treeland (0.12.5-1) unstable; urgency=medium
 
   * fix(workspace): keep multitask view open on window drop
   * fix(multitaskview): fit the workspace delete hint inside its
